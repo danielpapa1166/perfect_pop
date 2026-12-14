@@ -174,10 +174,24 @@ static volatile struct {
   uint32_t ltdc_pixel_format;
   uint32_t ltdc_line_length;
   uint32_t ltdc_line_count;
+  uint32_t ltdc_error;
+  uint32_t ltdc_error_callback_count;
   HAL_StatusTypeDef ltdc_config_status;
   HAL_StatusTypeDef refresh_status;
   uint32_t refresh_count;
 } s_panel_debug;
+
+void HAL_LTDC_ErrorCallback(LTDC_HandleTypeDef *hltdc)
+{
+    if (hltdc == m_ltdc_ptr) {
+        /* ISR context: retain evidence without making any LVGL calls.
+         * HAL_LTDC_ERROR_FU (0x02) identifies a pixel FIFO underrun.
+         * The HAL disables that IRQ after the first underrun; this count is
+         * error callback invocations, not a count of all corrupted frames. */
+        s_panel_debug.ltdc_error = HAL_LTDC_GetError(hltdc);
+        s_panel_debug.ltdc_error_callback_count++;
+    }
+}
 
 
 /* NOLOAD: clear only after MX_FMC_Init(). Both LVGL and LTDC use this array.
@@ -353,6 +367,8 @@ static HAL_StatusTypeDef Framebuffer_Config(void) {
   s_panel_debug.ltdc_line_length = LTDC_LAYER(m_ltdc_ptr, 0)->CFBLR;
   s_panel_debug.ltdc_line_count = LTDC_LAYER(m_ltdc_ptr, 0)->CFBLNR;
   s_panel_debug.ltdc_config_status = res;
+  /* Include any errors raised before this driver registered its LTDC handle. */
+  s_panel_debug.ltdc_error = HAL_LTDC_GetError(m_ltdc_ptr);
 
   __HAL_DSI_WRAPPER_ENABLE(m_dsi_ptr);
 

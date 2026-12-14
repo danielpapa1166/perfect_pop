@@ -1198,7 +1198,7 @@ static void MX_FMC_Init(void)
   SdramTiming.RowCycleDelay = 7;
   SdramTiming.WriteRecoveryTime = 2;
   SdramTiming.RPDelay = 2;
-  SdramTiming.RCDDelay = 16;
+  SdramTiming.RCDDelay = 2;
 
   if (HAL_SDRAM_Init(&hsdram1, &SdramTiming) != HAL_OK)
   {
