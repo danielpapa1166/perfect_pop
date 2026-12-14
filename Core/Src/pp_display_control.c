@@ -181,7 +181,7 @@ static volatile struct {
 
 
 /* NOLOAD: clear only after MX_FMC_Init(). Both LVGL and LTDC use this array.
- * The existing non-cacheable 2 MiB MPU region covers the entire framebuffer. */
+ * The non-cacheable SDRAM MPU region covers the entire framebuffer. */
 static uint32_t draw_buf[LCD_W * LCD_H]
     __attribute__((section(".sdram_framebuffer"), aligned(32)));
 

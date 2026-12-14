@@ -68,8 +68,9 @@ LVGL renders directly into one 800 x 480 x 4-byte framebuffer shared with LTDC
 at `0xC0000000` in external SDRAM (1,536,000 bytes / 1,500 KiB). The flash
 linker script reserves `.sdram_framebuffer` as a 32-byte-aligned `NOLOAD`
 section; `display_init()` clears it after `MX_FMC_Init()` has initialized SDRAM.
-The existing non-cacheable 2 MiB MPU region covers the entire framebuffer.
-Linker assertions check the base address and that the buffer fits this region.
+The non-cacheable MPU region covers all 16 MiB of SDRAM as Normal memory.
+The first 2 MiB are reserved for the display; linker assertions check the
+framebuffer base address and prevent overlap with the audio recording buffer.
 
 The path is LVGL -> SDRAM framebuffer -> LTDC -> DSI -> panel, using
 `LV_DISPLAY_RENDER_MODE_DIRECT` without a pixel copy in the flush callback.
@@ -151,3 +152,34 @@ The first path exposes the configuration header; the second exposes `ft6x06.h`.
 The `Middlewares` source entry includes both `ft6x06.c` and `ft6x06_reg.c` in the
 build. `FT6X06_TS_Drv_t` is the driver-table type; `FT6X06_TS_Driver` is the
 driver table exported by ST.
+
+## Startup audio recording test
+
+The microphone capture task starts a single recording after startup. At the
+nominal 48 kHz rate, `AUDIO_RECORDING_TIME_LIMIT_S` in
+`Core/Src/pp_audio_buffer_config.h` sets the limit to 30 seconds: 1,440,000 signed
+16-bit mono samples, or 2,880,000 bytes. The existing DFSDM-to-PCM conversion is
+preserved. The DSP queue and playback path are disconnected from capture.
+
+`pdmRecordingBuffer` is in the `.sdram_audio` NOLOAD section at `0xC0200000`,
+after the display reservation. FMC is initialized before capture begins.
+Only the prefix identified by `pdmRecordingStatus.sample_count` is valid;
+the rest of this NOLOAD buffer is not initialized. Inspect these in GDB:
+
+- `pdmRecordingStatus.state`: `PDM_RECORDING_ACTIVE`, then
+  `PDM_RECORDING_COMPLETE`, `PDM_RECORDING_OVERRUN`, or `PDM_RECORDING_ERROR`.
+- `pdmRecordingStatus.sample_count`: reaches 1,440,000 on normal completion.
+- `pdmRecordingStatus.overrun_count`: zero on successful completion; increments
+  if capture misses a DMA half or the DFSDM reports a regular overrun.
+- `audioFilterErrorCode`: the HAL's DFSDM/DMA error code, if any.
+
+DMA callbacks notify the capture task immediately. The task checks callback
+sequence and DMA position before and after copying each completed half. It
+stops on the first detected overwrite/overrun and retains the valid prefix.
+Normal completion stops DMA as well, so the samples remain available until
+reset. Pausing execution in the debugger while DMA continues may cause an
+overrun. No button or UART recording controls are implemented yet.
+
+Host tests for the capture task are documented in
+`tools/pdm_recording_test/README.md`. Physical SDRAM access and real-time capture
+still need validation on the board.

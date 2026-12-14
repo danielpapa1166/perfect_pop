@@ -212,10 +212,26 @@ SECTIONS
     __sdram_framebuffer_end__ = .;
   } >SDRAM
 
+  /* Audio starts after the 2 MiB display reservation. C startup must not
+     initialize this buffer before FMC is ready; capture overwrites it. */
+  .sdram_audio (ORIGIN(SDRAM) + 2M) (NOLOAD) :
+  {
+    . = ALIGN(32);
+    __sdram_audio_start__ = .;
+    *(.sdram_audio)
+    *(.sdram_audio.*)
+    . = ALIGN(32);
+    __sdram_audio_end__ = .;
+  } >SDRAM
+
   ASSERT(ADDR(.sdram_framebuffer) == ORIGIN(SDRAM),
          "Framebuffer must start at the SDRAM base")
   ASSERT(SIZEOF(.sdram_framebuffer) <= 2M,
-         "Framebuffer exceeds the non-cacheable 2 MiB SDRAM MPU region")
+         "Framebuffer exceeds the 2 MiB display reservation")
+  ASSERT(__sdram_framebuffer_end__ <= __sdram_audio_start__,
+         "Audio buffer overlaps the framebuffer")
+  ASSERT(__sdram_audio_end__ <= ORIGIN(SDRAM) + LENGTH(SDRAM),
+         "Audio buffer exceeds external SDRAM")
 
   /* Remove information from the compiler libraries */
   /DISCARD/ :
