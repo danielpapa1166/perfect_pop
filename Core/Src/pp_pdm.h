@@ -34,7 +34,8 @@ typedef enum {
     PDM_RECORDING_BUSY,
     PDM_RECORDING_INVALID_STATE,
     PDM_RECORDING_INVALID_CONTEXT,
-    PDM_RECORDING_COMMAND_ERROR
+    PDM_RECORDING_COMMAND_ERROR,
+    PDM_RECORDING_INVALID_ARGUMENT
 } pdm_recording_result_t;
 
 typedef struct {
@@ -42,7 +43,13 @@ typedef struct {
     uint32_t sample_count;
     uint32_t overrun_count;
     pdm_recording_command_t pending_command;
+    uint8_t buffer_in_use;
 } pdm_recording_status_t;
+
+typedef struct {
+    const int16_t *samples;
+    pdm_recording_status_t status;
+} pdm_recording_view_t;
 
 /* Inspect these in GDB. Only samples below sample_count are valid.
  * COMPLETE means the entire recording is retained and DMA has stopped. */
@@ -70,6 +77,12 @@ pdm_recording_result_t pdm_recording_clear(void);
 /* Coherent status snapshot; use this instead of reading individual globals
  * from another task. Reading status is also safe in interrupt context. */
 pdm_recording_status_t pdm_recording_get_status(void);
+
+/* Task-context read lease for an upload: accepts nonempty COMPLETE/STOPPED
+ * recordings only. Start/Clear remain BUSY until the owner releases the view.
+ * The owner must release exactly once, including on transfer failure. */
+pdm_recording_result_t pdm_recording_acquire_buffer(pdm_recording_view_t *view);
+void pdm_recording_release_buffer(void);
 
 /* Long-running capture worker. Initializes the module, then waits for Start. */
 int exec_pdm_task(DFSDM_Filter_HandleTypeDef * const dfsdm_filter_hdl);

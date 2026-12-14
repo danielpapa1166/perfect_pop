@@ -40,6 +40,8 @@ static void check_status_api(void)
     assert(pdm_recording_start() == PDM_RECORDING_INVALID_CONTEXT);
     assert(pdm_recording_stop() == PDM_RECORDING_INVALID_CONTEXT);
     assert(pdm_recording_clear() == PDM_RECORDING_INVALID_CONTEXT);
+    pdm_recording_view_t view;
+    assert(pdm_recording_acquire_buffer(&view) == PDM_RECORDING_INVALID_CONTEXT);
     (void)pdm_recording_get_status();
     assert(irq_mask == 0U);
     ipsr = 0U;
@@ -251,11 +253,23 @@ int main(void)
     assert(pdmRecordingStatus.state == PDM_RECORDING_COMPLETE);
     assert(pdmRecordingStatus.sample_count == 1440000U);
     assert(pdmRecordingStatus.overrun_count == 0U);
+    pdm_recording_view_t view;
+    assert(pdm_recording_acquire_buffer(NULL) == PDM_RECORDING_INVALID_ARGUMENT);
+    assert(pdm_recording_acquire_buffer(&view) == PDM_RECORDING_OK);
+    assert(view.samples == pdmRecordingBuffer && view.status.sample_count == 1440000U);
+    assert(pdm_recording_get_status().buffer_in_use == 1U);
+    assert(pdm_recording_acquire_buffer(&view) == PDM_RECORDING_BUSY);
+    assert(pdm_recording_start() == PDM_RECORDING_BUSY);
+    assert(pdm_recording_clear() == PDM_RECORDING_BUSY);
+    assert(pdm_recording_stop() == PDM_RECORDING_OK);
+    pdm_recording_release_buffer();
+    assert(pdm_recording_get_status().buffer_in_use == 0U);
     for (test_mode_t selected = BACKLOG; selected <= OVERWRITE_BEFORE_IRQ; selected++) {
         run(selected);
         assert(pdmRecordingStatus.state == PDM_RECORDING_OVERRUN);
         assert(pdmRecordingStatus.sample_count == 0U);
         assert(pdmRecordingStatus.overrun_count == 1U);
+        assert(pdm_recording_acquire_buffer(&view) == PDM_RECORDING_INVALID_STATE);
     }
     run(HARDWARE_OVERRUN);
     assert(pdmRecordingStatus.state == PDM_RECORDING_OVERRUN);
@@ -275,6 +289,8 @@ int main(void)
     run(MANUAL_STOP);
     assert(pdmRecordingStatus.state == PDM_RECORDING_STOPPED);
     assert(pdmRecordingStatus.sample_count == AUDIO_LEN);
+    assert(pdm_recording_acquire_buffer(&view) == PDM_RECORDING_OK);
+    pdm_recording_release_buffer();
     run(RESTART_AND_CLEAR);
     assert(pdmRecordingStatus.state == PDM_RECORDING_STOPPED);
     assert(pdmRecordingStatus.sample_count == AUDIO_LEN);

@@ -96,8 +96,9 @@ to inspect the internal RAM sections and the separate SDRAM framebuffer.
 
 The display task has an 8 KiB stack; the Debug build's first label-rendering
 call chain requires about 4 KiB before exception/context overhead. FreeRTOS has
-a separate 24 KiB heap to cover task stacks, task control blocks, and kernel
-objects. These sizes are also saved in `perfect_pop.ioc`.
+a separate 32 KiB heap to cover task stacks, task control blocks, and kernel
+objects, including the UART upload task's 2 KiB stack. These sizes are also
+saved in `perfect_pop.ioc`.
 
 Inspect `g_display_stack_min_free_bytes` in GDB after rendering to see the
 display task's minimum unused stack in bytes. Stack-overflow checking (method
@@ -204,7 +205,8 @@ is CLEARING while this happens. If stopping DMA fails, Clear stays rejected
 until a successful Stop or a board reset.
 
 The example in `Core/Src/pp_display_control.c` replaces the demo counter button
-with Start/Stop and Clear buttons and displays state, samples and overruns.
+with Start/Stop, Clear and Upload buttons and displays capture/transfer state,
+samples and overruns.
 It uses the public API from LVGL callbacks and polls status in the display task.
 
 For an example without touching the screen, set
@@ -218,7 +220,52 @@ sequence and DMA position before and after copying each completed half. It
 stops on the first detected overwrite/overrun and retains the valid prefix.
 Normal completion stops DMA as well, so samples remain available until Clear,
 the next Start, or reset. Pausing execution in the debugger while DMA continues
-may cause an overrun. UART recording controls are not implemented yet.
+may cause an overrun. UART commands for controlling capture are not implemented.
+
+## Upload a recording to the PC
+
+Install `pyserial` if necessary, then start the passive receiver **before**
+pressing Upload on the device:
+
+```sh
+python3 -m pip install pyserial
+python3 tools/serial_receiver/receive_recording.py \
+  --port /dev/ttyACM0 --baud 1500000 --output-dir captures
+```
+
+Record audio, stop manually or wait for the 30-second limit, then press
+**Upload audio**. Nonempty COMPLETE and STOPPED recordings are accepted.
+Start/Clear are blocked during the transfer so samples cannot change under the
+sender. The display shows transfer progress. A full recording takes roughly
+20 seconds to send at the configured 1.5 Mbaud, 8N1.
+
+The PC sends no commands or acknowledgements. The device sends START, CONFIG,
+DATA and END messages. CONFIG supplies the sample rate, sample format, number
+of samples and capture reason. Packet sequence/CRC checks plus a final sample
+count and whole-recording CRC prevent incomplete uploads from being accepted
+as complete WAV files. Invalid/incomplete files retain a `.wav.part` suffix.
+
+Valid recordings are saved as timestamped `.wav` files in `captures/`. The
+receiver keeps waiting for further uploads; use `--once` to exit after one
+successful recording. `--timeout` sets the active-transfer idle timeout
+(default 5 seconds); waiting for START is indefinite.
+
+Device text **Sent** means UART transmission finished; the passive host alone
+can confirm that a WAV was saved. Samples remain in SDRAM after success or
+failure, so the same recording can be uploaded again. UART live streaming and
+host control commands are outside this implementation.
+
+Firmware clients use `uart_upload_recording()` and `uart_upload_get_status()`
+from `Core/Src/pp_uart.h`. A task-context request returns OK when queued; status
+provides state, sent/total sample counts, transfer identifier and errors. The
+UART task stages packets in DMA-accessible SRAM, waits for DMA/TC completion,
+and releases the recording read lease on completion/failure. Existing integer
+diagnostic send APIs remain available but are serialized against uploads.
+The existing serial plotter/console reader continue to use their legacy frame
+format; use `receive_recording.py` for buffered WAV upload.
+
+Wire format: `tools/serial_receiver/PROTOCOL.md`. Automated sender/receiver
+tests: `tools/uart_upload_test/README.md`.
 
 Host tests for the capture task are documented in
 `tools/pdm_recording_test/README.md`. Physical SDRAM access and real-time capture
