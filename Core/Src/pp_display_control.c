@@ -14,10 +14,13 @@
 #include <string.h>
 #include "stm32f7xx_hal.h"
 #include "lvgl.h"
+#include "ft6x06.h"
 
 #define LCD_W    800U
 #define LCD_H    480U
 #define DISPLAY_REFRESH_TIMEOUT_MS 100U
+#define TOUCH_I2C_ADDRESS 0x54U /* Same shifted address as main.c. */
+#define TOUCH_I2C_TIMEOUT_MS 20U
 
 
 #define SDRAM_BASE_ADDR 0xC0000000UL
@@ -27,6 +30,138 @@ lv_obj_t *label = NULL;
 
 static LTDC_HandleTypeDef * m_ltdc_ptr;
 static DSI_HandleTypeDef * m_dsi_ptr;
+
+extern I2C_HandleTypeDef hi2c4;
+
+static lv_indev_t *s_touch_indev;
+static lv_point_t s_touch_point;
+static lv_indev_state_t s_touch_state = LV_INDEV_STATE_RELEASED;
+static volatile uint32_t s_touch_irq_count;
+static uint32_t s_touch_irq_handled;
+static uint32_t s_button_touch_count;
+
+void display_touch_interrupt_handler(void)
+{
+    /* ISR context: defer all I2C and LVGL work to the display task. */
+    s_touch_irq_count++;
+}
+
+static void touch_read_callback(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    data->point = s_touch_point;
+    data->state = s_touch_state;
+}
+
+static void touch_init(void)
+{
+    s_touch_indev = lv_indev_create();
+    if (s_touch_indev == NULL) {
+        Error_Handler();
+        return;
+    }
+    lv_indev_set_type(s_touch_indev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(s_touch_indev, touch_read_callback);
+    lv_indev_set_mode(s_touch_indev, LV_INDEV_MODE_EVENT);
+
+    /* main.c initializes the FT6X06 in polling mode; enable its INT output. */
+    uint8_t mode = FT6X06_G_MODE_INTERRUPT_TRIGGER;
+    if (HAL_I2C_Mem_Write(&hi2c4, TOUCH_I2C_ADDRESS, FT6X06_GMODE_REG,
+                          I2C_MEMADD_SIZE_8BIT, &mode, sizeof(mode),
+                          TOUCH_I2C_TIMEOUT_MS) != HAL_OK) {
+        Error_Handler();
+        return;
+    }
+
+    /* GPIO/EXTI/NVIC configuration belongs to CubeMX's MX_GPIO_Init().
+     * Request a startup sample without counting it as a hardware interrupt.
+     * The ISR may already have run before the display task was initialized. */
+    s_touch_irq_handled = s_touch_irq_count - 1U;
+}
+
+static void touch_process(void)
+{
+    const uint32_t irq_count = s_touch_irq_count;
+    if (irq_count == s_touch_irq_handled &&
+        s_touch_state == LV_INDEV_STATE_RELEASED &&
+        HAL_GPIO_ReadPin(LCD_INT_GPIO_Port, LCD_INT_Pin) == GPIO_PIN_SET) {
+        return;
+    }
+
+    /* Read status and the first point together. main.c's touch reads run in
+     * this same task, so they cannot overlap this transaction. */
+    uint8_t report[5];
+    if (HAL_I2C_Mem_Read(&hi2c4, TOUCH_I2C_ADDRESS, FT6X06_TD_STAT_REG,
+                         I2C_MEMADD_SIZE_8BIT, report, sizeof(report),
+                         TOUCH_I2C_TIMEOUT_MS) != HAL_OK) {
+        return; /* Keep the previous state and retry, avoiding a false press. */
+    }
+
+    const uint32_t touches = report[0] & FT6X06_TD_STATUS_BIT_MASK;
+    if (touches > FT6X06_MAX_NB_TOUCH) {
+        return;
+    }
+    if (touches != 0U) {
+        const uint32_t raw_x =
+            ((uint32_t)(report[1] & FT6X06_P1_XH_TP_BIT_MASK) << 8) | report[2];
+        const uint32_t raw_y =
+            ((uint32_t)(report[3] & FT6X06_P1_YH_TP_BIT_MASK) << 8) | report[4];
+        if (raw_x >= LCD_H || raw_y >= LCD_W) {
+            return;
+        }
+
+        /* STM32F769I Discovery landscape: swap axes, then invert screen Y. */
+        s_touch_point.x = (int32_t)raw_y;
+        s_touch_point.y = (int32_t)(LCD_H - 1U - raw_x);
+        s_touch_state = LV_INDEV_STATE_PRESSED;
+    }
+    else {
+        s_touch_state = LV_INDEV_STATE_RELEASED;
+    }
+
+    /* An IRQ arriving during I2C remains pending for the next task iteration.
+     * While pressed, keep sampling to detect release even without another IRQ.
+     * The caller's existing 100 ms period also limits short-tap detection. */
+    s_touch_irq_handled = irq_count;
+    lv_indev_read(s_touch_indev);
+}
+
+static void demo_button_event_callback(lv_event_t *event)
+{
+    if (lv_event_get_code(event) == LV_EVENT_PRESSED) {
+        s_button_touch_count++;
+        lv_obj_t *button_label = lv_event_get_user_data(event);
+        lv_label_set_text_fmt(button_label, "Demo: %lu",
+                              (unsigned long)s_button_touch_count);
+    }
+}
+
+static void demo_button_init(void)
+{
+    lv_obj_t *button = lv_button_create(lv_screen_active());
+    if (button == NULL) {
+        Error_Handler();
+        return;
+    }
+    lv_obj_set_size(button, 180, 60);
+    lv_obj_update_layout(label);
+    lv_obj_align_to(button, label, LV_ALIGN_OUT_BOTTOM_MID, 0, 24);
+
+    lv_obj_t *button_label = lv_label_create(button);
+    if (button_label == NULL) {
+        Error_Handler();
+        return;
+    }
+    s_button_touch_count = 0U;
+    lv_label_set_text(button_label, "Demo: 0");
+    lv_obj_center(button_label);
+
+    /* PRESSED fires once on touch-down; holding does not repeat the count. */
+    if (lv_obj_add_event_cb(button, demo_button_event_callback,
+                            LV_EVENT_PRESSED, button_label) == NULL) {
+        Error_Handler();
+    }
+}
 
 /* Keep panel readbacks available to GDB, including each read's status. */
 static volatile struct {
@@ -127,6 +262,9 @@ void LVGL_Init(void)
 
     lv_label_set_text(label, "Szia Agi!");
     lv_obj_center(label);
+
+    demo_button_init();
+    touch_init();
 }
 
 
@@ -371,6 +509,8 @@ void display_cyclic_exec_funciton(uint8_t data) {
   sprintf(buffer, "Szia Agi! %u %u", test_cnt++, data);
 
   lv_label_set_text(label, buffer);
+
+  touch_process();
 
   lv_timer_handler();
 

@@ -205,6 +205,7 @@ void Error_Handler(void);
 #define FMC_A2_GPIO_Port GPIOF
 #define LCD_INT_Pin GPIO_PIN_13
 #define LCD_INT_GPIO_Port GPIOI
+#define LCD_INT_EXTI_IRQn EXTI15_10_IRQn
 #define uSD_Detect_Pin GPIO_PIN_15
 #define uSD_Detect_GPIO_Port GPIOI
 #define ARD_D5_PWM_Pin GPIO_PIN_8
@@ -289,6 +290,7 @@ void Error_Handler(void);
 #define RMII_REF_CLK_GPIO_Port GPIOA
 #define B_USER_Pin GPIO_PIN_0
 #define B_USER_GPIO_Port GPIOA
+#define B_USER_EXTI_IRQn EXTI0_IRQn
 #define ARD_A1_Pin GPIO_PIN_4
 #define ARD_A1_GPIO_Port GPIOA
 #define RMII_RXD0_Pin GPIO_PIN_4
