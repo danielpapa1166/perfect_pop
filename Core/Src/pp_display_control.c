@@ -15,6 +15,7 @@
 #include "stm32f7xx_hal.h"
 #include "lvgl.h"
 #include "ft6x06.h"
+#include "pp_pdm.h"
 
 #define LCD_W    800U
 #define LCD_H    480U
@@ -38,7 +39,11 @@ static lv_point_t s_touch_point;
 static lv_indev_state_t s_touch_state = LV_INDEV_STATE_RELEASED;
 static volatile uint32_t s_touch_irq_count;
 static uint32_t s_touch_irq_handled;
-static uint32_t s_button_touch_count;
+static lv_obj_t *s_capture_button;
+static lv_obj_t *s_capture_button_label;
+static lv_obj_t *s_clear_button;
+static lv_obj_t *s_capture_status_label;
+static pdm_recording_result_t s_capture_command_result;
 
 void display_touch_interrupt_handler(void)
 {
@@ -126,39 +131,105 @@ static void touch_process(void)
     lv_indev_read(s_touch_indev);
 }
 
-static void demo_button_event_callback(lv_event_t *event)
+static const char *recording_state_text(pdm_recording_status_t status)
 {
-    if (lv_event_get_code(event) == LV_EVENT_PRESSED) {
-        s_button_touch_count++;
-        lv_obj_t *button_label = lv_event_get_user_data(event);
-        lv_label_set_text_fmt(button_label, "Demo: %lu",
-                              (unsigned long)s_button_touch_count);
+    switch (status.pending_command) {
+        case PDM_RECORDING_COMMAND_START: return "Starting";
+        case PDM_RECORDING_COMMAND_STOP: return "Stopping";
+        case PDM_RECORDING_COMMAND_CLEAR: return "Clearing";
+        default: break;
+    }
+    switch (status.state) {
+        case PDM_RECORDING_IDLE: return "Idle";
+        case PDM_RECORDING_ACTIVE: return "Recording";
+        case PDM_RECORDING_COMPLETE: return "Complete";
+        case PDM_RECORDING_STOPPED: return "Stopped";
+        case PDM_RECORDING_CLEARING: return "Clearing";
+        case PDM_RECORDING_OVERRUN: return "Capture overrun";
+        default: return "Capture error";
     }
 }
 
-static void demo_button_init(void)
+static const char *recording_command_message(void)
 {
-    lv_obj_t *button = lv_button_create(lv_screen_active());
-    if (button == NULL) {
+    switch (s_capture_command_result) {
+        case PDM_RECORDING_OK: return "";
+        case PDM_RECORDING_NOT_READY: return "Capture is not ready";
+        case PDM_RECORDING_BUSY: return "Capture is busy";
+        case PDM_RECORDING_INVALID_STATE: return "Stop capture before clearing";
+        case PDM_RECORDING_INVALID_CONTEXT: return "Command requires task context";
+        default: return "Capture command failed";
+    }
+}
+
+static void recording_controls_update(void)
+{
+    const pdm_recording_status_t status = pdm_recording_get_status();
+    const int pending = status.pending_command != PDM_RECORDING_COMMAND_NONE;
+    const int active = status.state == PDM_RECORDING_ACTIVE;
+    lv_label_set_text(s_capture_button_label, active ? "Stop recording" : "Start recording");
+    if (pending) lv_obj_add_state(s_capture_button, LV_STATE_DISABLED);
+    else lv_obj_remove_state(s_capture_button, LV_STATE_DISABLED);
+    if (pending || active) lv_obj_add_state(s_clear_button, LV_STATE_DISABLED);
+    else lv_obj_remove_state(s_clear_button, LV_STATE_DISABLED);
+
+    lv_label_set_text_fmt(s_capture_status_label,
+        "%s\nSamples: %lu / %lu\nOverruns: %lu\n%s",
+        recording_state_text(status), (unsigned long)status.sample_count,
+        (unsigned long)AUDIO_RECORDING_SAMPLE_COUNT,
+        (unsigned long)status.overrun_count, recording_command_message());
+}
+
+/* Example API clients: these run in the display task, outside the GPIO ISR.
+ * OK means accepted; recording_controls_update() observes actual completion. */
+static void recording_button_event_callback(lv_event_t *event)
+{
+    (void)event;
+    const pdm_recording_status_t status = pdm_recording_get_status();
+    s_capture_command_result = status.state == PDM_RECORDING_ACTIVE
+        ? pdm_recording_stop() : pdm_recording_start();
+}
+
+static void recording_clear_event_callback(lv_event_t *event)
+{
+    (void)event;
+    s_capture_command_result = pdm_recording_clear();
+}
+
+static void recording_controls_init(void)
+{
+    s_capture_button = lv_button_create(lv_screen_active());
+    s_clear_button = lv_button_create(lv_screen_active());
+    if (s_capture_button == NULL || s_clear_button == NULL) {
         Error_Handler();
         return;
     }
-    lv_obj_set_size(button, 180, 60);
+    lv_obj_set_size(s_capture_button, 180, 60);
+    lv_obj_set_size(s_clear_button, 180, 60);
     lv_obj_update_layout(label);
-    lv_obj_align_to(button, label, LV_ALIGN_OUT_BOTTOM_MID, 0, 24);
+    lv_obj_align_to(s_capture_button, label, LV_ALIGN_OUT_BOTTOM_MID, -98, 24);
+    lv_obj_align_to(s_clear_button, s_capture_button, LV_ALIGN_OUT_RIGHT_MID, 16, 0);
 
-    lv_obj_t *button_label = lv_label_create(button);
-    if (button_label == NULL) {
+    s_capture_button_label = lv_label_create(s_capture_button);
+    lv_obj_t *clear_label = lv_label_create(s_clear_button);
+    s_capture_status_label = lv_label_create(lv_screen_active());
+    if (s_capture_button_label == NULL || clear_label == NULL ||
+        s_capture_status_label == NULL) {
         Error_Handler();
         return;
     }
-    s_button_touch_count = 0U;
-    lv_label_set_text(button_label, "Demo: 0");
-    lv_obj_center(button_label);
+    lv_label_set_text(clear_label, "Clear recording");
+    lv_obj_center(clear_label);
+    lv_obj_center(s_capture_button_label);
+    lv_obj_set_style_text_align(s_capture_status_label, LV_TEXT_ALIGN_CENTER, 0);
+    recording_controls_update();
+    lv_obj_align_to(s_capture_status_label, s_capture_button,
+                    LV_ALIGN_OUT_BOTTOM_MID, 98, 16);
 
-    /* PRESSED fires once on touch-down; holding does not repeat the count. */
-    if (lv_obj_add_event_cb(button, demo_button_event_callback,
-                            LV_EVENT_PRESSED, button_label) == NULL) {
+    if (lv_obj_add_event_cb(s_capture_button, recording_button_event_callback,
+                            LV_EVENT_PRESSED, NULL) == NULL ||
+        lv_obj_add_event_cb(s_clear_button, recording_clear_event_callback,
+                            LV_EVENT_PRESSED, NULL) == NULL) {
         Error_Handler();
     }
 }
@@ -174,14 +245,28 @@ static volatile struct {
   uint32_t ltdc_pixel_format;
   uint32_t ltdc_line_length;
   uint32_t ltdc_line_count;
+  uint32_t ltdc_error;
+  uint32_t ltdc_error_callback_count;
   HAL_StatusTypeDef ltdc_config_status;
   HAL_StatusTypeDef refresh_status;
   uint32_t refresh_count;
 } s_panel_debug;
 
+void HAL_LTDC_ErrorCallback(LTDC_HandleTypeDef *hltdc)
+{
+    if (hltdc == m_ltdc_ptr) {
+        /* ISR context: retain evidence without making any LVGL calls.
+         * HAL_LTDC_ERROR_FU (0x02) identifies a pixel FIFO underrun.
+         * The HAL disables that IRQ after the first underrun; this count is
+         * error callback invocations, not a count of all corrupted frames. */
+        s_panel_debug.ltdc_error = HAL_LTDC_GetError(hltdc);
+        s_panel_debug.ltdc_error_callback_count++;
+    }
+}
+
 
 /* NOLOAD: clear only after MX_FMC_Init(). Both LVGL and LTDC use this array.
- * The existing non-cacheable 2 MiB MPU region covers the entire framebuffer. */
+ * The non-cacheable SDRAM MPU region covers the entire framebuffer. */
 static uint32_t draw_buf[LCD_W * LCD_H]
     __attribute__((section(".sdram_framebuffer"), aligned(32)));
 
@@ -263,7 +348,7 @@ void LVGL_Init(void)
     lv_label_set_text(label, "Szia Agi!");
     lv_obj_center(label);
 
-    demo_button_init();
+    recording_controls_init();
     touch_init();
 }
 
@@ -353,6 +438,8 @@ static HAL_StatusTypeDef Framebuffer_Config(void) {
   s_panel_debug.ltdc_line_length = LTDC_LAYER(m_ltdc_ptr, 0)->CFBLR;
   s_panel_debug.ltdc_line_count = LTDC_LAYER(m_ltdc_ptr, 0)->CFBLNR;
   s_panel_debug.ltdc_config_status = res;
+  /* Include any errors raised before this driver registered its LTDC handle. */
+  s_panel_debug.ltdc_error = HAL_LTDC_GetError(m_ltdc_ptr);
 
   __HAL_DSI_WRAPPER_ENABLE(m_dsi_ptr);
 
@@ -511,6 +598,7 @@ void display_cyclic_exec_funciton(uint8_t data) {
   lv_label_set_text(label, buffer);
 
   touch_process();
+  recording_controls_update();
 
   lv_timer_handler();
 

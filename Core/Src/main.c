@@ -1198,7 +1198,7 @@ static void MX_FMC_Init(void)
   SdramTiming.RowCycleDelay = 7;
   SdramTiming.WriteRecoveryTime = 2;
   SdramTiming.RPDelay = 2;
-  SdramTiming.RCDDelay = 16;
+  SdramTiming.RCDDelay = 2;
 
   if (HAL_SDRAM_Init(&hsdram1, &SdramTiming) != HAL_OK)
   {
@@ -1705,6 +1705,20 @@ void OTM8009A_IO_Delay(uint32_t Delay) {
 void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN 5 */
+#if AUDIO_RECORDING_STARTUP_TEST && !SAI_TEST_TONE_ONLY
+  /* Optional example client: issue one explicit Start after module startup.
+   * Other clients (e.g. LVGL callbacks) use the same public interface. */
+  pdm_recording_result_t result;
+  do {
+    result = pdm_recording_start();
+    if (result == PDM_RECORDING_NOT_READY) {
+      osDelay(1U);
+    }
+  } while (result == PDM_RECORDING_NOT_READY);
+  if (result != PDM_RECORDING_OK) {
+    Error_Handler();
+  }
+#endif
   /* Infinite loop */
   for(;;)
   {
@@ -1724,6 +1738,7 @@ void StartDefaultTask(void *argument)
 void start_audio_producer(void *argument)
 {
   /* USER CODE BEGIN start_audio_producer */
+#if SAI_TEST_TONE_ONLY
   static volatile int sai_init_status;
 
   sai_init_status = sai_init(&hsai_BlockA1, &hdma_sai1_a, &hi2c4);
@@ -1731,7 +1746,6 @@ void start_audio_producer(void *argument)
     Error_Handler();
   }
 
-#if SAI_TEST_TONE_ONLY
   if (sai_test_tone_start_1khz() != 0) {
     Error_Handler();
   }
@@ -1740,8 +1754,9 @@ void start_audio_producer(void *argument)
     osDelay(1000U);
   }
 #else
-  const int ret = exec_pdm_task(&hdfsdm1_filter0);
-  (void) ret;
+  if (exec_pdm_task(&hdfsdm1_filter0) != 0) {
+    Error_Handler();
+  }
 #endif
   /* USER CODE END start_audio_producer */
 }
@@ -1771,25 +1786,11 @@ void start_audio_filter(void *argument)
 {
   /* USER CODE BEGIN start_audio_filter */
 
-  static float xcorr_out_f[AUDIO_LEN];
-  static int16_t xcorr_out_s16[AUDIO_LEN];
-
-
-  /* Infinite loop */
+  /* DSP is disconnected from the capture path while local recording is added.
+   * Keep the task entry point for CubeMX; DSP and ring-buffer code remain. */
   for(;;)
   {
-    osDelay(1);
-    const int filter_res = pop_audio_buffer();
-    if(filter_res == 0) {
-    	// no error
-    	get_xcorr_buffer_48kHz(xcorr_out_f);
-
-    	for(int i = 0; i < AUDIO_LEN; i ++) {
-    		xcorr_out_s16[i] = (int16_t)xcorr_out_f[i];
-    	}
-
-    	send_uart_int16(xcorr_out_s16, AUDIO_LEN);
-    }
+    osDelay(1000U);
   }
   /* USER CODE END start_audio_filter */
 }
@@ -1836,9 +1837,10 @@ void MPU_Config(void)
   MPU_InitStruct.Enable = MPU_REGION_ENABLE;
   MPU_InitStruct.Number = MPU_REGION_NUMBER0;
   MPU_InitStruct.BaseAddress = 0xC0000000;
-  MPU_InitStruct.Size = MPU_REGION_SIZE_2MB;
+  /* Framebuffer and recording buffer share normal, non-cacheable SDRAM. */
+  MPU_InitStruct.Size = MPU_REGION_SIZE_16MB;
   MPU_InitStruct.SubRegionDisable = 0x0;
-  MPU_InitStruct.TypeExtField = MPU_TEX_LEVEL0;
+  MPU_InitStruct.TypeExtField = MPU_TEX_LEVEL1;
   MPU_InitStruct.AccessPermission = MPU_REGION_FULL_ACCESS;
   MPU_InitStruct.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
   MPU_InitStruct.IsShareable = MPU_ACCESS_NOT_SHAREABLE;
