@@ -1705,6 +1705,20 @@ void OTM8009A_IO_Delay(uint32_t Delay) {
 void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN 5 */
+#if AUDIO_RECORDING_STARTUP_TEST && !SAI_TEST_TONE_ONLY
+  /* Optional example client: issue one explicit Start after module startup.
+   * Other clients (e.g. LVGL callbacks) use the same public interface. */
+  pdm_recording_result_t result;
+  do {
+    result = pdm_recording_start();
+    if (result == PDM_RECORDING_NOT_READY) {
+      osDelay(1U);
+    }
+  } while (result == PDM_RECORDING_NOT_READY);
+  if (result != PDM_RECORDING_OK) {
+    Error_Handler();
+  }
+#endif
   /* Infinite loop */
   for(;;)
   {

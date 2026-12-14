@@ -22,6 +22,14 @@ typedef struct {
 #define CLEAR_BIT(reg, bits) ((reg) &= ~(bits))
 
 void test_memory_barrier(void);
+uint32_t test_get_primask(void);
+void test_disable_irq(void);
+void test_set_primask(uint32_t mask);
+uint32_t test_get_ipsr(void);
+#define __get_PRIMASK() test_get_primask()
+#define __disable_irq() test_disable_irq()
+#define __set_PRIMASK(mask) test_set_primask(mask)
+#define __get_IPSR() test_get_ipsr()
 #define __DMB() test_memory_barrier()
 #define __DSB() ((void)0)
 

@@ -11,4 +11,9 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
 This compiles the actual capture task against minimal HAL/RTOS stubs. It checks
 the complete 30-second recording, sample ordering, stopping at capacity, missed
 DMA events, DMA reusing a half during/before copying, hardware overruns, and
-startup/stop/wait/DMA errors. It cannot validate physical SDRAM or MCU scheduling.
+startup/stop/wait/DMA errors. It also tests waiting for an explicit Start,
+manual Stop, restarting, physical clearing of the entire buffer, command
+serialization, context/readiness checks, notification failures, status IRQ-mask
+preservation, and Stop racing with automatic completion.
+
+It cannot validate physical SDRAM, MCU scheduling, or touchscreen rendering.
