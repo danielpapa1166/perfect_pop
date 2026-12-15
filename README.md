@@ -267,6 +267,17 @@ format; use `receive_recording.py` for buffered WAV upload.
 Wire format: `tools/serial_receiver/PROTOCOL.md`. Automated sender/receiver
 tests: `tools/uart_upload_test/README.md`.
 
+Plot a saved WAV recording as a spectrogram (requires NumPy and Matplotlib,
+already listed in `tools/serial_receiver/requirements.txt`):
+
+```sh
+python3 tools/serial_receiver/plot_spectrogram.py captures/recording_example.wav
+```
+
+The sample rate is read from the WAV header. Use `--max-frequency 10000` to
+limit the frequency axis, `--fft-size 1024` to change the FFT window, or
+`--output spectrogram.png` to save the plot instead of opening a window.
+
 Host tests for the capture task are documented in
 `tools/pdm_recording_test/README.md`. Physical SDRAM access and real-time capture
 still need validation on the board.
