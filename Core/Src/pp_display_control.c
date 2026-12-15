@@ -16,6 +16,7 @@
 #include "lvgl.h"
 #include "ft6x06.h"
 #include "pp_pdm.h"
+#include "pp_uart.h"
 
 #define LCD_W    800U
 #define LCD_H    480U
@@ -42,8 +43,11 @@ static uint32_t s_touch_irq_handled;
 static lv_obj_t *s_capture_button;
 static lv_obj_t *s_capture_button_label;
 static lv_obj_t *s_clear_button;
+static lv_obj_t *s_upload_button;
 static lv_obj_t *s_capture_status_label;
 static pdm_recording_result_t s_capture_command_result;
+static uart_upload_result_t s_upload_request_result;
+static int s_last_action_upload;
 
 void display_touch_interrupt_handler(void)
 {
@@ -152,6 +156,16 @@ static const char *recording_state_text(pdm_recording_status_t status)
 
 static const char *recording_command_message(void)
 {
+    if (s_last_action_upload) {
+        switch (s_upload_request_result) {
+            case UART_UPLOAD_OK: return "";
+            case UART_UPLOAD_NOT_READY: return "UART is not ready";
+            case UART_UPLOAD_BUSY: return "UART or recording buffer is busy";
+            case UART_UPLOAD_NO_RECORDING: return "No stopped recording to upload";
+            case UART_UPLOAD_INVALID_CONTEXT: return "Upload requires task context";
+            default: return "Upload request failed";
+        }
+    }
     switch (s_capture_command_result) {
         case PDM_RECORDING_OK: return "";
         case PDM_RECORDING_NOT_READY: return "Capture is not ready";
@@ -162,22 +176,41 @@ static const char *recording_command_message(void)
     }
 }
 
+static const char *upload_state_text(uart_upload_state_t state)
+{
+    switch (state) {
+        case UART_UPLOAD_IDLE: return "Idle";
+        case UART_UPLOAD_QUEUED: return "Queued";
+        case UART_UPLOAD_SENDING: return "Sending";
+        case UART_UPLOAD_COMPLETE: return "Sent";
+        default: return "Failed";
+    }
+}
+
 static void recording_controls_update(void)
 {
     const pdm_recording_status_t status = pdm_recording_get_status();
+    const uart_upload_status_t upload = uart_upload_get_status();
     const int pending = status.pending_command != PDM_RECORDING_COMMAND_NONE;
     const int active = status.state == PDM_RECORDING_ACTIVE;
     lv_label_set_text(s_capture_button_label, active ? "Stop recording" : "Start recording");
-    if (pending) lv_obj_add_state(s_capture_button, LV_STATE_DISABLED);
+    if (pending || status.buffer_in_use) lv_obj_add_state(s_capture_button, LV_STATE_DISABLED);
     else lv_obj_remove_state(s_capture_button, LV_STATE_DISABLED);
-    if (pending || active) lv_obj_add_state(s_clear_button, LV_STATE_DISABLED);
+    if (pending || active || status.buffer_in_use) lv_obj_add_state(s_clear_button, LV_STATE_DISABLED);
     else lv_obj_remove_state(s_clear_button, LV_STATE_DISABLED);
+    const int uploadable = status.sample_count > 0U &&
+        (status.state == PDM_RECORDING_COMPLETE || status.state == PDM_RECORDING_STOPPED);
+    if (pending || active || status.buffer_in_use || !uploadable)
+        lv_obj_add_state(s_upload_button, LV_STATE_DISABLED);
+    else lv_obj_remove_state(s_upload_button, LV_STATE_DISABLED);
 
     lv_label_set_text_fmt(s_capture_status_label,
-        "%s\nSamples: %lu / %lu\nOverruns: %lu\n%s",
+        "%s\nSamples: %lu / %lu\nOverruns: %lu\nLast upload: %s (%lu / %lu)\n%s",
         recording_state_text(status), (unsigned long)status.sample_count,
         (unsigned long)AUDIO_RECORDING_SAMPLE_COUNT,
-        (unsigned long)status.overrun_count, recording_command_message());
+        (unsigned long)status.overrun_count, upload_state_text(upload.state),
+        (unsigned long)upload.sent_samples, (unsigned long)upload.total_samples,
+        recording_command_message());
 }
 
 /* Example API clients: these run in the display task, outside the GPIO ISR.
@@ -185,6 +218,7 @@ static void recording_controls_update(void)
 static void recording_button_event_callback(lv_event_t *event)
 {
     (void)event;
+    s_last_action_upload = 0;
     const pdm_recording_status_t status = pdm_recording_get_status();
     s_capture_command_result = status.state == PDM_RECORDING_ACTIVE
         ? pdm_recording_stop() : pdm_recording_start();
@@ -193,42 +227,58 @@ static void recording_button_event_callback(lv_event_t *event)
 static void recording_clear_event_callback(lv_event_t *event)
 {
     (void)event;
+    s_last_action_upload = 0;
     s_capture_command_result = pdm_recording_clear();
+}
+
+static void recording_upload_event_callback(lv_event_t *event)
+{
+    (void)event;
+    s_last_action_upload = 1;
+    s_upload_request_result = uart_upload_recording();
 }
 
 static void recording_controls_init(void)
 {
     s_capture_button = lv_button_create(lv_screen_active());
     s_clear_button = lv_button_create(lv_screen_active());
-    if (s_capture_button == NULL || s_clear_button == NULL) {
+    s_upload_button = lv_button_create(lv_screen_active());
+    if (s_capture_button == NULL || s_clear_button == NULL || s_upload_button == NULL) {
         Error_Handler();
         return;
     }
     lv_obj_set_size(s_capture_button, 180, 60);
     lv_obj_set_size(s_clear_button, 180, 60);
+    lv_obj_set_size(s_upload_button, 180, 60);
     lv_obj_update_layout(label);
-    lv_obj_align_to(s_capture_button, label, LV_ALIGN_OUT_BOTTOM_MID, -98, 24);
+    lv_obj_align_to(s_capture_button, label, LV_ALIGN_OUT_BOTTOM_MID, -196, 24);
     lv_obj_align_to(s_clear_button, s_capture_button, LV_ALIGN_OUT_RIGHT_MID, 16, 0);
+    lv_obj_align_to(s_upload_button, s_clear_button, LV_ALIGN_OUT_RIGHT_MID, 16, 0);
 
     s_capture_button_label = lv_label_create(s_capture_button);
     lv_obj_t *clear_label = lv_label_create(s_clear_button);
+    lv_obj_t *upload_label = lv_label_create(s_upload_button);
     s_capture_status_label = lv_label_create(lv_screen_active());
-    if (s_capture_button_label == NULL || clear_label == NULL ||
+    if (s_capture_button_label == NULL || clear_label == NULL || upload_label == NULL ||
         s_capture_status_label == NULL) {
         Error_Handler();
         return;
     }
     lv_label_set_text(clear_label, "Clear recording");
+    lv_label_set_text(upload_label, "Upload audio");
     lv_obj_center(clear_label);
+    lv_obj_center(upload_label);
     lv_obj_center(s_capture_button_label);
     lv_obj_set_style_text_align(s_capture_status_label, LV_TEXT_ALIGN_CENTER, 0);
     recording_controls_update();
     lv_obj_align_to(s_capture_status_label, s_capture_button,
-                    LV_ALIGN_OUT_BOTTOM_MID, 98, 16);
+                    LV_ALIGN_OUT_BOTTOM_MID, 196, 16);
 
     if (lv_obj_add_event_cb(s_capture_button, recording_button_event_callback,
                             LV_EVENT_PRESSED, NULL) == NULL ||
         lv_obj_add_event_cb(s_clear_button, recording_clear_event_callback,
+                            LV_EVENT_PRESSED, NULL) == NULL ||
+        lv_obj_add_event_cb(s_upload_button, recording_upload_event_callback,
                             LV_EVENT_PRESSED, NULL) == NULL) {
         Error_Handler();
     }

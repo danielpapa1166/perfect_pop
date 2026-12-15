@@ -15,5 +15,7 @@ startup/stop/wait/DMA errors. It also tests waiting for an explicit Start,
 manual Stop, restarting, physical clearing of the entire buffer, command
 serialization, context/readiness checks, notification failures, status IRQ-mask
 preservation, and Stop racing with automatic completion.
+It also verifies that upload read leases accept COMPLETE/STOPPED recordings,
+reject error recordings, and prevent Start/Clear until the lease is released.
 
 It cannot validate physical SDRAM, MCU scheduling, or touchscreen rendering.

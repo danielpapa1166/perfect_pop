@@ -106,7 +106,7 @@ const osThreadAttr_t audio_producer_attributes = {
 osThreadId_t uart_handlerHandle;
 const osThreadAttr_t uart_handler_attributes = {
   .name = "uart_handler",
-  .stack_size = 128 * 4,
+  .stack_size = 512 * 4,
   .priority = (osPriority_t) osPriorityLow,
 };
 /* Definitions for audio_filter */
@@ -1771,7 +1771,9 @@ void start_audio_producer(void *argument)
 void start_uart_handler(void *argument)
 {
   /* USER CODE BEGIN start_uart_handler */
-  (void) exec_uart_task(&huart1);
+  if (exec_uart_task(&huart1) != 0) {
+    Error_Handler();
+  }
   /* USER CODE END start_uart_handler */
 }
 

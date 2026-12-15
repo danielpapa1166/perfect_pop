@@ -84,6 +84,10 @@ static pdm_recording_result_t recording_request(pdm_recording_command_t command)
     else if (pdmRecordingStatus.pending_command != PDM_RECORDING_COMMAND_NONE) {
         result = PDM_RECORDING_BUSY;
     }
+    else if (pdmRecordingStatus.buffer_in_use != 0U &&
+             command != PDM_RECORDING_COMMAND_STOP) {
+        result = PDM_RECORDING_BUSY;
+    }
     else if (command == PDM_RECORDING_COMMAND_START && m_dma_running != 0U) {
         result = PDM_RECORDING_BUSY;
     }
@@ -123,6 +127,39 @@ pdm_recording_result_t pdm_recording_stop(void)
 pdm_recording_result_t pdm_recording_clear(void)
 {
     return recording_request(PDM_RECORDING_COMMAND_CLEAR);
+}
+
+pdm_recording_result_t pdm_recording_acquire_buffer(pdm_recording_view_t *view)
+{
+    if (__get_IPSR() != 0U) return PDM_RECORDING_INVALID_CONTEXT;
+    if (view == NULL) return PDM_RECORDING_INVALID_ARGUMENT;
+
+    pdm_recording_result_t result = PDM_RECORDING_OK;
+    const uint32_t mask = recording_lock();
+    if (m_capture_ready == 0U) result = PDM_RECORDING_NOT_READY;
+    else if (m_dma_running != 0U || pdmRecordingStatus.buffer_in_use != 0U ||
+             pdmRecordingStatus.pending_command != PDM_RECORDING_COMMAND_NONE) {
+        result = PDM_RECORDING_BUSY;
+    }
+    else if (pdmRecordingStatus.sample_count == 0U ||
+             (pdmRecordingStatus.state != PDM_RECORDING_COMPLETE &&
+              pdmRecordingStatus.state != PDM_RECORDING_STOPPED)) {
+        result = PDM_RECORDING_INVALID_STATE;
+    }
+    else {
+        pdmRecordingStatus.buffer_in_use = 1U;
+        view->samples = pdmRecordingBuffer;
+        view->status = pdmRecordingStatus;
+    }
+    __set_PRIMASK(mask);
+    return result;
+}
+
+void pdm_recording_release_buffer(void)
+{
+    const uint32_t mask = recording_lock();
+    pdmRecordingStatus.buffer_in_use = 0U;
+    __set_PRIMASK(mask);
 }
 
 // ----------------------------------------------------------------------------
@@ -301,6 +338,7 @@ int exec_pdm_task(DFSDM_Filter_HandleTypeDef * const dfsdm_filter_hdl)
     pdmRecordingStatus.sample_count = 0U;
     pdmRecordingStatus.overrun_count = 0U;
     pdmRecordingStatus.pending_command = PDM_RECORDING_COMMAND_NONE;
+    pdmRecordingStatus.buffer_in_use = 0U;
     __DMB();
     m_capture_ready = 1U;
 
