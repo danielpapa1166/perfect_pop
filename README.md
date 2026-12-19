@@ -209,6 +209,14 @@ with Start/Stop, Clear and Upload buttons and displays capture/transfer state,
 samples and overruns.
 It uses the public API from LVGL callbacks and polls status in the display task.
 
+The **Live streaming** checkbox selects a UI preview of the future live mode.
+Unchecked (the default), Start/Stop controls buffered recording. Checked,
+Start/Stop toggles only the live UI state, and the status explicitly identifies
+it as a preview with no audio transmission. Clear/Upload are disabled in this
+mode. Mode changes are disabled during recording, upload, pending capture
+commands, and an active live preview; stop the preview before switching back.
+Host readiness, actual streaming, and its automatic stop are future work.
+
 For an example without touching the screen, set
 `AUDIO_RECORDING_STARTUP_TEST` to `1U` in `pp_audio_buffer_config.h`.
 `StartDefaultTask()` in `main.c` then explicitly calls `pdm_recording_start()`
