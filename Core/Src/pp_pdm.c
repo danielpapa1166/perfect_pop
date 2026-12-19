@@ -26,6 +26,12 @@ static uint32_t m_handled_sequence;
 static volatile uint8_t m_capture_ready;
 static volatile uint8_t m_dma_running;
 static uint32_t m_command_generation;
+static volatile uint8_t m_live_reserved;
+static uint8_t m_live_mode;
+static int16_t m_live_queue[AUDIO_LIVE_QUEUE_SAMPLES];
+static volatile uint32_t m_live_write, m_live_read;
+static void (*m_live_notify)(void);
+volatile pdm_live_status_t pdmLiveStatus;
 #define PDM_CAPTURE_READY 1U
 #define PDM_CONTROL_READY 2U
 #define PDM_CLEAR_CHUNK_SAMPLES 2048U
@@ -34,6 +40,8 @@ _Static_assert(AUDIO_LEN > 0 && AUDIO_LEN % 2 == 0,
                "DMA capture requires two equal halves");
 _Static_assert(AUDIO_RECORDING_SAMPLE_COUNT > 0,
                "Recording duration must be positive");
+_Static_assert(AUDIO_LIVE_QUEUE_SAMPLES >= H_AUDIO_LEN,
+               "Live queue must fit a DMA half");
 
 /* NOLOAD: FMC is initialized before this task starts. No startup memset is
  * needed: sample_count identifies the portion written during this recording. */
@@ -78,9 +86,13 @@ static pdm_recording_result_t recording_request(pdm_recording_command_t command)
     int queued = 0;
     uint32_t generation = 0U;
     const uint32_t mask = recording_lock();
+    const int live = command == PDM_RECORDING_COMMAND_START_LIVE ||
+                     command == PDM_RECORDING_COMMAND_STOP_LIVE;
     if (m_capture_ready == 0U) {
         result = PDM_RECORDING_NOT_READY;
     }
+    else if (m_live_reserved && !live) result = PDM_RECORDING_BUSY;
+    else if (live && !m_live_reserved) result = PDM_RECORDING_INVALID_STATE;
     else if (pdmRecordingStatus.pending_command != PDM_RECORDING_COMMAND_NONE) {
         result = PDM_RECORDING_BUSY;
     }
@@ -88,13 +100,15 @@ static pdm_recording_result_t recording_request(pdm_recording_command_t command)
              command != PDM_RECORDING_COMMAND_STOP) {
         result = PDM_RECORDING_BUSY;
     }
-    else if (command == PDM_RECORDING_COMMAND_START && m_dma_running != 0U) {
+    else if ((command == PDM_RECORDING_COMMAND_START ||
+              command == PDM_RECORDING_COMMAND_START_LIVE) && m_dma_running != 0U) {
         result = PDM_RECORDING_BUSY;
     }
     else if (command == PDM_RECORDING_COMMAND_CLEAR && m_dma_running != 0U) {
         result = PDM_RECORDING_INVALID_STATE;
     }
-    else if (command != PDM_RECORDING_COMMAND_STOP || m_dma_running != 0U) {
+    else if ((command != PDM_RECORDING_COMMAND_STOP &&
+              command != PDM_RECORDING_COMMAND_STOP_LIVE) || m_dma_running != 0U) {
         pdmRecordingStatus.pending_command = command;
         generation = ++m_command_generation;
         queued = 1;
@@ -137,7 +151,7 @@ pdm_recording_result_t pdm_recording_acquire_buffer(pdm_recording_view_t *view)
     pdm_recording_result_t result = PDM_RECORDING_OK;
     const uint32_t mask = recording_lock();
     if (m_capture_ready == 0U) result = PDM_RECORDING_NOT_READY;
-    else if (m_dma_running != 0U || pdmRecordingStatus.buffer_in_use != 0U ||
+    else if (m_live_reserved || m_dma_running != 0U || pdmRecordingStatus.buffer_in_use != 0U ||
              pdmRecordingStatus.pending_command != PDM_RECORDING_COMMAND_NONE) {
         result = PDM_RECORDING_BUSY;
     }
@@ -160,6 +174,83 @@ void pdm_recording_release_buffer(void)
     const uint32_t mask = recording_lock();
     pdmRecordingStatus.buffer_in_use = 0U;
     __set_PRIMASK(mask);
+}
+
+pdm_live_status_t pdm_live_get_status(void)
+{
+    const uint32_t mask = recording_lock();
+    const pdm_live_status_t status = pdmLiveStatus;
+    __set_PRIMASK(mask);
+    return status;
+}
+
+pdm_recording_result_t pdm_live_reserve(void (*notify)(void))
+{
+    if (__get_IPSR() != 0U) return PDM_RECORDING_INVALID_CONTEXT;
+    pdm_recording_result_t result = PDM_RECORDING_OK;
+    const uint32_t mask = recording_lock();
+    if (!m_capture_ready) result = PDM_RECORDING_NOT_READY;
+    else if (m_live_reserved || m_dma_running || pdmRecordingStatus.buffer_in_use ||
+             pdmRecordingStatus.pending_command != PDM_RECORDING_COMMAND_NONE)
+        result = PDM_RECORDING_BUSY;
+    else {
+        m_live_reserved = 1U;
+        m_live_mode = 1U;
+        m_live_write = m_live_read = 0U;
+        m_live_notify = notify;
+        pdmLiveStatus = (pdm_live_status_t){ .state = PDM_RECORDING_WAITING_HOST };
+    }
+    __set_PRIMASK(mask);
+    return result;
+}
+
+pdm_recording_result_t pdm_live_start(void)
+{
+    return recording_request(PDM_RECORDING_COMMAND_START_LIVE);
+}
+
+pdm_recording_result_t pdm_live_stop(void)
+{
+    return recording_request(PDM_RECORDING_COMMAND_STOP_LIVE);
+}
+
+pdm_recording_result_t pdm_live_release(void)
+{
+    if (__get_IPSR() != 0U) return PDM_RECORDING_INVALID_CONTEXT;
+    const uint32_t mask = recording_lock();
+    if (m_dma_running || pdmRecordingStatus.pending_command != PDM_RECORDING_COMMAND_NONE) {
+        __set_PRIMASK(mask);
+        return PDM_RECORDING_BUSY;
+    }
+    if (pdmLiveStatus.state == PDM_RECORDING_WAITING_HOST)
+        pdmLiveStatus.state = PDM_RECORDING_STOPPED;
+    m_live_reserved = m_live_mode = 0U;
+    m_live_notify = NULL;
+    __set_PRIMASK(mask);
+    return PDM_RECORDING_OK;
+}
+
+uint32_t pdm_live_read(int16_t *samples, uint32_t capacity)
+{
+    if (!samples || !capacity || !m_live_reserved) return 0U;
+    const uint32_t read = m_live_read;
+    const uint32_t available = m_live_write - read;
+    const uint32_t count = available < capacity ? available : capacity;
+    const uint32_t offset = read % AUDIO_LIVE_QUEUE_SAMPLES;
+    uint32_t first = AUDIO_LIVE_QUEUE_SAMPLES - offset;
+    if (first > count) first = count;
+    __DMB();
+    memcpy(samples, &m_live_queue[offset], first * sizeof(int16_t));
+    memcpy(samples + first, m_live_queue, (count - first) * sizeof(int16_t));
+    __DMB();
+    m_live_read = read + count;
+    return count;
+}
+
+static void capture_set_state(pdm_recording_state_t state)
+{
+    if (m_live_mode) pdmLiveStatus.state = state;
+    else pdmRecordingStatus.state = state;
 }
 
 // ----------------------------------------------------------------------------
@@ -212,7 +303,8 @@ static int recording_half_is_stable(uint32_t sequence, size_t offset)
 
 static pdm_recording_state_t recording_overrun(void)
 {
-    pdmRecordingStatus.overrun_count++;
+    if (m_live_mode) pdmLiveStatus.overrun_count++;
+    else pdmRecordingStatus.overrun_count++;
     return PDM_RECORDING_OVERRUN;
 }
 
@@ -241,14 +333,29 @@ static pdm_recording_state_t recording_copy_half(uint32_t sequence)
         return recording_filter_error();
     }
 
-    const uint32_t stored = pdmRecordingStatus.sample_count;
+    const uint32_t stored = m_live_mode ? pdmLiveStatus.sample_count : pdmRecordingStatus.sample_count;
     const uint32_t remaining = AUDIO_RECORDING_SAMPLE_COUNT - stored;
     const uint32_t count = remaining < H_AUDIO_LEN ? remaining : H_AUDIO_LEN;
-    memcpy(&pdmRecordingBuffer[stored], &micAudioBuf[offset],
-           count * sizeof(pdmRecordingBuffer[0]));
-    __DMB();
-    pdmRecordingStatus.sample_count = stored + count;
-    return (pdmRecordingStatus.sample_count == AUDIO_RECORDING_SAMPLE_COUNT)
+    if (m_live_mode) {
+        const uint32_t write = m_live_write;
+        if (count > AUDIO_LIVE_QUEUE_SAMPLES - (write - m_live_read)) return recording_overrun();
+        const uint32_t position = write % AUDIO_LIVE_QUEUE_SAMPLES;
+        uint32_t first = AUDIO_LIVE_QUEUE_SAMPLES - position;
+        if (first > count) first = count;
+        memcpy(&m_live_queue[position], &micAudioBuf[offset], first * sizeof(int16_t));
+        memcpy(m_live_queue, &micAudioBuf[offset + first], (count - first) * sizeof(int16_t));
+        __DMB();
+        m_live_write = write + count;
+        pdmLiveStatus.sample_count = stored + count;
+        if (m_live_notify && m_live_write - m_live_read >= AUDIO_LIVE_PACKET_SAMPLES)
+            m_live_notify();
+    }
+    else {
+        memcpy(&pdmRecordingBuffer[stored], &micAudioBuf[offset], count * sizeof(int16_t));
+        __DMB();
+        pdmRecordingStatus.sample_count = stored + count;
+    }
+    return (stored + count == AUDIO_RECORDING_SAMPLE_COUNT)
         ? PDM_RECORDING_COMPLETE : PDM_RECORDING_ACTIVE;
 }
 
@@ -263,9 +370,13 @@ static void recording_start_dma(void)
 	audioFilterCpltCount = 0U;
 	audioFilterErrorCode = DFSDM_FILTER_ERROR_NONE;
     m_filter_handle->ErrorCode = DFSDM_FILTER_ERROR_NONE;
-	pdmRecordingStatus.sample_count = 0U;
-	pdmRecordingStatus.overrun_count = 0U;
-	pdmRecordingStatus.state = PDM_RECORDING_ACTIVE;
+    if (m_live_mode) {
+        pdmLiveStatus.sample_count = pdmLiveStatus.overrun_count = 0U;
+    }
+    else {
+        pdmRecordingStatus.sample_count = pdmRecordingStatus.overrun_count = 0U;
+    }
+    capture_set_state(PDM_RECORDING_ACTIVE);
 
 	memset(micRecBuf, 0, sizeof(micRecBuf));
 	memset(micAudioBuf, 0, sizeof(micAudioBuf));
@@ -277,7 +388,8 @@ static void recording_start_dma(void)
 
 	if (res != HAL_OK) {
 		CLEAR_BIT(m_filter_handle->Instance->FLTCR2, DFSDM_FLTCR2_ROVRIE);
-		pdmRecordingStatus.state = PDM_RECORDING_ERROR;
+        capture_set_state(PDM_RECORDING_ERROR);
+        if (m_live_mode && m_live_notify) m_live_notify();
 	}
     else {
         m_dma_running = 1U;
@@ -298,8 +410,9 @@ static void recording_stop_dma(pdm_recording_state_t result)
         result = recording_filter_error();
     }
     __DSB();
-    pdmRecordingStatus.state = result;
+    capture_set_state(result);
     (void)osThreadFlagsClear(PDM_CAPTURE_READY);
+    if (m_live_mode && m_live_notify) m_live_notify();
 }
 
 static void recording_clear_buffer(void)
@@ -339,6 +452,8 @@ int exec_pdm_task(DFSDM_Filter_HandleTypeDef * const dfsdm_filter_hdl)
     pdmRecordingStatus.overrun_count = 0U;
     pdmRecordingStatus.pending_command = PDM_RECORDING_COMMAND_NONE;
     pdmRecordingStatus.buffer_in_use = 0U;
+    m_live_reserved = m_live_mode = 0U;
+    pdmLiveStatus = (pdm_live_status_t){0};
     __DMB();
     m_capture_ready = 1U;
 
@@ -350,7 +465,7 @@ int exec_pdm_task(DFSDM_Filter_HandleTypeDef * const dfsdm_filter_hdl)
                 recording_stop_dma(PDM_RECORDING_ERROR);
             }
             else {
-                pdmRecordingStatus.state = PDM_RECORDING_ERROR;
+                capture_set_state(PDM_RECORDING_ERROR);
             }
             const uint32_t mask = recording_lock();
             pdmRecordingStatus.pending_command = PDM_RECORDING_COMMAND_NONE;
@@ -363,9 +478,15 @@ int exec_pdm_task(DFSDM_Filter_HandleTypeDef * const dfsdm_filter_hdl)
         if (command != PDM_RECORDING_COMMAND_NONE) {
             switch (command) {
                 case PDM_RECORDING_COMMAND_START:
+                    m_live_mode = 0U;
+                    recording_start_dma();
+                    break;
+                case PDM_RECORDING_COMMAND_START_LIVE:
+                    m_live_mode = 1U;
                     recording_start_dma();
                     break;
                 case PDM_RECORDING_COMMAND_STOP:
+                case PDM_RECORDING_COMMAND_STOP_LIVE:
                     /* The limit/error may have stopped DMA after the caller
                      * queued Stop. Preserve that terminal state in this case. */
                     if (m_dma_running != 0U) {
@@ -386,7 +507,8 @@ int exec_pdm_task(DFSDM_Filter_HandleTypeDef * const dfsdm_filter_hdl)
 
         /* A failed DMA stop leaves the hardware running, but the retained
          * recording must stay frozen until Stop can succeed or the board resets. */
-        if (m_dma_running == 0U || pdmRecordingStatus.state != PDM_RECORDING_ACTIVE ||
+        if (m_dma_running == 0U ||
+            (m_live_mode ? pdmLiveStatus.state : pdmRecordingStatus.state) != PDM_RECORDING_ACTIVE ||
             (flags & PDM_CAPTURE_READY) == 0U) {
             continue;
         }

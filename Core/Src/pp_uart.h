@@ -20,7 +20,9 @@ typedef enum {
     UART_UPLOAD_QUEUED,
     UART_UPLOAD_SENDING,
     UART_UPLOAD_COMPLETE,
-    UART_UPLOAD_ERROR
+    UART_UPLOAD_ERROR,
+    UART_UPLOAD_WAITING_HOST,
+    UART_UPLOAD_STOPPING
 } uart_upload_state_t;
 
 typedef enum {
@@ -38,7 +40,9 @@ typedef enum {
     UART_UPLOAD_ERROR_TX_TIMEOUT,
     UART_UPLOAD_ERROR_UART,
     UART_UPLOAD_ERROR_TX_ABORT,
-    UART_UPLOAD_ERROR_RTOS
+    UART_UPLOAD_ERROR_RTOS,
+    UART_UPLOAD_ERROR_HOST_TIMEOUT,
+    UART_UPLOAD_ERROR_CAPTURE
 } uart_upload_error_t;
 
 typedef struct {
@@ -48,6 +52,8 @@ typedef struct {
     uint32_t sent_samples;
     uart_upload_error_t error;
     uint32_t hal_error;
+    uint8_t live;
+    uint8_t host_ready;
 } uart_upload_status_t;
 
 extern volatile uart_upload_status_t uartUploadStatus;
@@ -59,6 +65,11 @@ extern volatile uart_upload_status_t uartUploadStatus;
  * Upload never deletes samples: the same recording can be uploaded again. */
 uart_upload_result_t uart_upload_recording(void);
 uart_upload_status_t uart_upload_get_status(void);
+
+/* Live START/CONFIG -> host READY -> capture. Stop drains the queue and sends
+ * END; the configured recording limit also stops live capture automatically. */
+uart_upload_result_t uart_live_start(void);
+uart_upload_result_t uart_live_stop(void);
 
 int exec_uart_task(UART_HandleTypeDef * const uart_hdl);
 int send_uart_int32(const int32_t * const txBuffer, size_t bufferSize);

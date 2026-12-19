@@ -17,6 +17,10 @@
 #define AUDIO_RECORDING_SAMPLE_COUNT \
     (AUDIO_SAMPLE_RATE_HZ * AUDIO_RECORDING_TIME_LIMIT_S)
 
+/* Live capture queue: about 170 ms at 48 kHz, independent of stored audio. */
+#define AUDIO_LIVE_QUEUE_SAMPLES 8192U
+#define AUDIO_LIVE_PACKET_SAMPLES 512U
+
 /* Optional explicit Start call from StartDefaultTask() for testing the API.
  * Leave disabled to wait for the touchscreen or another command client. */
 #ifndef AUDIO_RECORDING_STARTUP_TEST

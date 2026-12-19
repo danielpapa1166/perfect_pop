@@ -17,5 +17,8 @@ serialization, context/readiness checks, notification failures, status IRQ-mask
 preservation, and Stop racing with automatic completion.
 It also verifies that upload read leases accept COMPLETE/STOPPED recordings,
 reject error recordings, and prevent Start/Clear until the lease is released.
+Live cases cover the full 30-second limit with ordered PCM across queue wrap,
+manual Stop, queue overflow, DMA start/error/stop failure and stop retry. They
+check reservation ownership and preservation of the entire stored SDRAM buffer.
 
 It cannot validate physical SDRAM, MCU scheduling, or touchscreen rendering.

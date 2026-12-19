@@ -25,6 +25,21 @@ uint32_t test_get_ipsr(void) { return ipsr; }
 void test_memory_barrier(void) {}
 osThreadId_t osThreadGetId(void) { return &uart; }
 uint32_t osKernelGetTickFreq(void) { return 1000U; }
+uint32_t HAL_GetTick(void) { return 0U; }
+HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_DMA(UART_HandleTypeDef *handle, uint8_t *data, uint16_t size)
+{
+    assert(handle == &uart && data == m_rx_dma && size == sizeof(m_rx_dma));
+    return HAL_OK;
+}
+/* Live is exercised separately against the real capture task/queue. */
+pdm_recording_result_t pdm_live_reserve(void (*notify)(void)) { (void)notify; return PDM_RECORDING_BUSY; }
+pdm_recording_result_t pdm_live_start(void) { return PDM_RECORDING_INVALID_STATE; }
+pdm_recording_result_t pdm_live_stop(void) { return PDM_RECORDING_OK; }
+pdm_recording_result_t pdm_live_release(void) { return PDM_RECORDING_OK; }
+pdm_live_status_t pdm_live_get_status(void) { return (pdm_live_status_t){0}; }
+pdm_recording_status_t pdm_recording_get_status(void) { return pdmRecordingStatus; }
+uint32_t pdm_live_read(int16_t *samples, uint32_t capacity)
+{ (void)samples; (void)capacity; return 0U; }
 
 pdm_recording_result_t pdm_recording_acquire_buffer(pdm_recording_view_t *view)
 {

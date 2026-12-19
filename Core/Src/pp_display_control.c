@@ -44,10 +44,12 @@ static lv_obj_t *s_capture_button;
 static lv_obj_t *s_capture_button_label;
 static lv_obj_t *s_clear_button;
 static lv_obj_t *s_upload_button;
+static lv_obj_t *s_live_streaming_checkbox;
 static lv_obj_t *s_capture_status_label;
 static pdm_recording_result_t s_capture_command_result;
 static uart_upload_result_t s_upload_request_result;
 static int s_last_action_upload;
+static int s_live_streaming_selected;
 
 void display_touch_interrupt_handler(void)
 {
@@ -183,7 +185,25 @@ static const char *upload_state_text(uart_upload_state_t state)
         case UART_UPLOAD_QUEUED: return "Queued";
         case UART_UPLOAD_SENDING: return "Sending";
         case UART_UPLOAD_COMPLETE: return "Sent";
+        case UART_UPLOAD_WAITING_HOST: return "Waiting for PC";
+        case UART_UPLOAD_STOPPING: return "Stopping";
         default: return "Failed";
+    }
+}
+
+static int transfer_busy(uart_upload_status_t status)
+{
+    return status.state == UART_UPLOAD_QUEUED || status.state == UART_UPLOAD_SENDING ||
+           status.state == UART_UPLOAD_WAITING_HOST || status.state == UART_UPLOAD_STOPPING;
+}
+
+static const char *stream_error_text(uart_upload_status_t status)
+{
+    if (!status.live || status.state != UART_UPLOAD_ERROR) return recording_command_message();
+    switch (status.error) {
+        case UART_UPLOAD_ERROR_HOST_TIMEOUT: return "PC not ready or disconnected";
+        case UART_UPLOAD_ERROR_CAPTURE: return "Capture failed / queue overrun";
+        default: return "UART transfer failed";
     }
 }
 
@@ -193,19 +213,43 @@ static void recording_controls_update(void)
     const uart_upload_status_t upload = uart_upload_get_status();
     const int pending = status.pending_command != PDM_RECORDING_COMMAND_NONE;
     const int active = status.state == PDM_RECORDING_ACTIVE;
-    lv_label_set_text(s_capture_button_label, active ? "Stop recording" : "Start recording");
-    if (pending || status.buffer_in_use) lv_obj_add_state(s_capture_button, LV_STATE_DISABLED);
+    const int upload_busy = transfer_busy(upload);
+    const int live_busy = upload_busy && upload.live;
+    const int backend_busy = pending || active || status.buffer_in_use || upload_busy;
+    const int capture_button_disabled = s_live_streaming_selected
+        ? ((!live_busy && backend_busy) || upload.state == UART_UPLOAD_STOPPING)
+        : (pending || status.buffer_in_use || upload_busy);
+
+    lv_label_set_text(s_capture_button_label, s_live_streaming_selected
+        ? (live_busy ? "Stop stream" : "Start stream")
+        : (active ? "Stop recording" : "Start recording"));
+    if (capture_button_disabled) lv_obj_add_state(s_capture_button, LV_STATE_DISABLED);
     else lv_obj_remove_state(s_capture_button, LV_STATE_DISABLED);
-    if (pending || active || status.buffer_in_use) lv_obj_add_state(s_clear_button, LV_STATE_DISABLED);
+    if (s_live_streaming_selected || backend_busy) lv_obj_add_state(s_clear_button, LV_STATE_DISABLED);
     else lv_obj_remove_state(s_clear_button, LV_STATE_DISABLED);
     const int uploadable = status.sample_count > 0U &&
         (status.state == PDM_RECORDING_COMPLETE || status.state == PDM_RECORDING_STOPPED);
-    if (pending || active || status.buffer_in_use || !uploadable)
+    if (s_live_streaming_selected || backend_busy || !uploadable)
         lv_obj_add_state(s_upload_button, LV_STATE_DISABLED);
     else lv_obj_remove_state(s_upload_button, LV_STATE_DISABLED);
+    if (backend_busy)
+        lv_obj_add_state(s_live_streaming_checkbox, LV_STATE_DISABLED);
+    else lv_obj_remove_state(s_live_streaming_checkbox, LV_STATE_DISABLED);
+
+    if (s_live_streaming_selected) {
+        const pdm_live_status_t live = pdm_live_get_status();
+        lv_label_set_text_fmt(s_capture_status_label,
+            "Mode: Live streaming\nStream: %s | PC: %s\nCaptured: %lu / %lu\nSent: %lu\nOverruns: %lu\n%s",
+            upload.live ? upload_state_text(upload.state) : "Idle",
+            upload.live && upload.host_ready ? "Ready" : "Waiting",
+            (unsigned long)live.sample_count, (unsigned long)AUDIO_RECORDING_SAMPLE_COUNT,
+            (unsigned long)(upload.live ? upload.sent_samples : 0U),
+            (unsigned long)live.overrun_count, stream_error_text(upload));
+        return;
+    }
 
     lv_label_set_text_fmt(s_capture_status_label,
-        "%s\nSamples: %lu / %lu\nOverruns: %lu\nLast upload: %s (%lu / %lu)\n%s",
+        "Mode: Buffered recording\nCapture: %s\nSamples: %lu / %lu\nOverruns: %lu\nLast upload: %s (%lu / %lu)\n%s",
         recording_state_text(status), (unsigned long)status.sample_count,
         (unsigned long)AUDIO_RECORDING_SAMPLE_COUNT,
         (unsigned long)status.overrun_count, upload_state_text(upload.state),
@@ -218,10 +262,39 @@ static void recording_controls_update(void)
 static void recording_button_event_callback(lv_event_t *event)
 {
     (void)event;
-    s_last_action_upload = 0;
     const pdm_recording_status_t status = pdm_recording_get_status();
+    if (s_live_streaming_selected) {
+        const uart_upload_status_t upload = uart_upload_get_status();
+        s_last_action_upload = 1;
+        s_upload_request_result = upload.live && transfer_busy(upload)
+            ? uart_live_stop() : uart_live_start();
+        recording_controls_update();
+        return;
+    }
+    s_last_action_upload = 0;
     s_capture_command_result = status.state == PDM_RECORDING_ACTIVE
         ? pdm_recording_stop() : pdm_recording_start();
+}
+
+static void recording_mode_event_callback(lv_event_t *event)
+{
+    (void)event;
+    const pdm_recording_status_t status = pdm_recording_get_status();
+    const uart_upload_status_t upload = uart_upload_get_status();
+    if (status.state == PDM_RECORDING_ACTIVE ||
+        status.buffer_in_use || status.pending_command != PDM_RECORDING_COMMAND_NONE ||
+        transfer_busy(upload)) {
+        /* Restore the selected mode if a client became busy since the last
+         * display update. Programmatic state changes do not emit this event. */
+        if (s_live_streaming_selected)
+            lv_obj_add_state(s_live_streaming_checkbox, LV_STATE_CHECKED);
+        else lv_obj_remove_state(s_live_streaming_checkbox, LV_STATE_CHECKED);
+        return;
+    }
+    s_live_streaming_selected = lv_obj_is_checked(s_live_streaming_checkbox);
+    s_last_action_upload = 0;
+    s_capture_command_result = PDM_RECORDING_OK;
+    recording_controls_update();
 }
 
 static void recording_clear_event_callback(lv_event_t *event)
@@ -240,10 +313,12 @@ static void recording_upload_event_callback(lv_event_t *event)
 
 static void recording_controls_init(void)
 {
+    s_live_streaming_checkbox = lv_checkbox_create(lv_screen_active());
     s_capture_button = lv_button_create(lv_screen_active());
     s_clear_button = lv_button_create(lv_screen_active());
     s_upload_button = lv_button_create(lv_screen_active());
-    if (s_capture_button == NULL || s_clear_button == NULL || s_upload_button == NULL) {
+    if (s_live_streaming_checkbox == NULL || s_capture_button == NULL ||
+        s_clear_button == NULL || s_upload_button == NULL) {
         Error_Handler();
         return;
     }
@@ -251,6 +326,8 @@ static void recording_controls_init(void)
     lv_obj_set_size(s_clear_button, 180, 60);
     lv_obj_set_size(s_upload_button, 180, 60);
     lv_obj_update_layout(label);
+    lv_checkbox_set_text(s_live_streaming_checkbox, "Live streaming");
+    lv_obj_align_to(s_live_streaming_checkbox, label, LV_ALIGN_OUT_TOP_MID, 0, -24);
     lv_obj_align_to(s_capture_button, label, LV_ALIGN_OUT_BOTTOM_MID, -196, 24);
     lv_obj_align_to(s_clear_button, s_capture_button, LV_ALIGN_OUT_RIGHT_MID, 16, 0);
     lv_obj_align_to(s_upload_button, s_clear_button, LV_ALIGN_OUT_RIGHT_MID, 16, 0);
@@ -274,7 +351,9 @@ static void recording_controls_init(void)
     lv_obj_align_to(s_capture_status_label, s_capture_button,
                     LV_ALIGN_OUT_BOTTOM_MID, 196, 16);
 
-    if (lv_obj_add_event_cb(s_capture_button, recording_button_event_callback,
+    if (lv_obj_add_event_cb(s_live_streaming_checkbox, recording_mode_event_callback,
+                            LV_EVENT_VALUE_CHANGED, NULL) == NULL ||
+        lv_obj_add_event_cb(s_capture_button, recording_button_event_callback,
                             LV_EVENT_PRESSED, NULL) == NULL ||
         lv_obj_add_event_cb(s_clear_button, recording_clear_event_callback,
                             LV_EVENT_PRESSED, NULL) == NULL ||

@@ -7,7 +7,8 @@
 typedef enum {
     NORMAL, BACKLOG, OVERWRITE_DURING_COPY, OVERWRITE_BEFORE_IRQ,
     HARDWARE_OVERRUN, DMA_ERROR, WAIT_ERROR, START_ERROR, STOP_ERROR,
-    MANUAL_STOP, RESTART_AND_CLEAR, NOTIFY_ERROR, STOP_AT_LIMIT
+    MANUAL_STOP, RESTART_AND_CLEAR, NOTIFY_ERROR, STOP_AT_LIMIT,
+    LIVE_AUTO, LIVE_MANUAL, LIVE_QUEUE_FULL, LIVE_DMA_ERROR, LIVE_START_ERROR, LIVE_STOP_ERROR
 } test_mode_t;
 
 static test_mode_t mode;
@@ -19,6 +20,7 @@ static uint32_t pending_flags, emitted_halves, stop_count, start_count;
 static uint32_t irq_mask, ipsr, copy_barriers, control_phase, clear_delays;
 static int initial_start_issued, overwrite_armed, fail_notification;
 static int stop_error_checked;
+static uint32_t live_consumed, live_notifications;
 
 static int16_t expected_sample(uint32_t index)
 {
@@ -87,12 +89,84 @@ static void finish(void)
     longjmp(task_finished, 1);
 }
 
+static void live_notify(void) { live_notifications++; }
+
+static void consume_live(void)
+{
+    int16_t samples[137];
+    uint32_t count;
+    while ((count = pdm_live_read(samples, 137U)) != 0U) {
+        for (uint32_t i = 0U; i < count; i++)
+            assert(samples[i] == expected_sample(live_consumed++));
+    }
+}
+
+static uint32_t live_step(uint32_t flags)
+{
+    if (!initial_start_issued) {
+        pdmRecordingStatus.state = PDM_RECORDING_STOPPED;
+        pdmRecordingStatus.sample_count = 8U;
+        ipsr = 1U;
+        assert(pdm_live_reserve(live_notify) == PDM_RECORDING_INVALID_CONTEXT);
+        ipsr = 0U;
+        assert(pdm_live_reserve(live_notify) == PDM_RECORDING_OK);
+        assert(pdm_live_get_status().state == PDM_RECORDING_WAITING_HOST);
+        assert(start_count == 0U);
+        assert(pdm_recording_start() == PDM_RECORDING_BUSY);
+        assert(pdm_recording_clear() == PDM_RECORDING_BUSY);
+        pdm_recording_view_t view;
+        assert(pdm_recording_acquire_buffer(&view) == PDM_RECORDING_BUSY);
+        assert(pdm_live_start() == PDM_RECORDING_OK);
+        initial_start_issued = 1;
+    }
+    else {
+        const pdm_live_status_t status = pdm_live_get_status();
+        if (mode != LIVE_QUEUE_FULL || status.state != PDM_RECORDING_ACTIVE) consume_live();
+        if (status.state != PDM_RECORDING_ACTIVE) {
+            if (mode == LIVE_STOP_ERROR) {
+                assert(m_dma_running && status.state == PDM_RECORDING_ERROR);
+                assert(pdm_live_release() == PDM_RECORDING_BUSY);
+                /* Retry Stop after the simulated peripheral failure clears. */
+                stop_error_checked = 1;
+                assert(pdm_live_stop() == PDM_RECORDING_OK);
+                return osThreadFlagsClear(flags);
+            }
+            assert(!m_dma_running && live_consumed == status.sample_count);
+            assert(live_notifications > 0U);
+            assert(pdm_live_release() == PDM_RECORDING_OK);
+            assert(pdmRecordingStatus.state == PDM_RECORDING_STOPPED);
+            assert(pdmRecordingStatus.sample_count == 8U);
+            pdm_recording_view_t view;
+            assert(pdm_recording_acquire_buffer(&view) == PDM_RECORDING_OK);
+            pdm_recording_release_buffer();
+            finish();
+        }
+        assert(pdm_live_release() == PDM_RECORDING_BUSY);
+        if ((mode == LIVE_MANUAL || mode == LIVE_STOP_ERROR) && emitted_halves == 17U) {
+            assert(pdm_live_stop() == PDM_RECORDING_OK);
+        }
+        else if (mode == LIVE_DMA_ERROR && emitted_halves == 2U) {
+            filter.ErrorCode = DFSDM_FILTER_ERROR_DMA;
+            HAL_DFSDM_FilterErrorCallback(&filter);
+        }
+        else emit_half();
+    }
+    return osThreadFlagsClear(flags);
+}
+
 uint32_t osThreadFlagsWait(uint32_t flags, uint32_t options, uint32_t timeout)
 {
     assert(flags == (PDM_CAPTURE_READY | PDM_CONTROL_READY));
     assert(options == osFlagsWaitAny && timeout == osWaitForever);
     assert(irq_mask == 0U);
     if (pending_flags != 0U) return osThreadFlagsClear(flags);
+    if (mode >= LIVE_AUTO) {
+        if (mode == LIVE_STOP_ERROR && stop_error_checked) {
+            assert(!m_dma_running && pdm_live_release() == PDM_RECORDING_OK);
+            finish();
+        }
+        return live_step(flags);
+    }
 
     const pdm_recording_status_t status = pdm_recording_get_status();
     if (!initial_start_issued) {
@@ -195,14 +269,14 @@ HAL_StatusTypeDef HAL_DFSDM_FilterRegularStart_DMA(
     assert((registers.FLTCR2 & DFSDM_FLTCR2_ROVRIE) != 0U);
     start_count++;
     emitted_halves = 0U;
-    return mode == START_ERROR ? HAL_ERROR : HAL_OK;
+    return mode == START_ERROR || mode == LIVE_START_ERROR ? HAL_ERROR : HAL_OK;
 }
 
 HAL_StatusTypeDef HAL_DFSDM_FilterRegularStop_DMA(DFSDM_Filter_HandleTypeDef *handle)
 {
     assert(handle == &filter);
     stop_count++;
-    return mode == STOP_ERROR ? HAL_ERROR : HAL_OK;
+    return mode == STOP_ERROR || (mode == LIVE_STOP_ERROR && !stop_error_checked) ? HAL_ERROR : HAL_OK;
 }
 
 int osDelay(uint32_t ticks)
@@ -226,6 +300,7 @@ static void run(test_mode_t selected)
     irq_mask = ipsr = copy_barriers = control_phase = clear_delays = 0U;
     initial_start_issued = overwrite_armed = fail_notification = 0;
     stop_error_checked = 0;
+    live_consumed = live_notifications = 0U;
     m_capture_ready = m_dma_running = 0U;
     m_capture_thread = NULL;
     filter.ErrorCode = DFSDM_FILTER_ERROR_NONE;
@@ -240,6 +315,11 @@ static void run(test_mode_t selected)
     }
     assert((registers.FLTCR2 & DFSDM_FLTCR2_ROVRIE) == 0U);
     const pdm_recording_status_t status = pdm_recording_get_status();
+    if (mode >= LIVE_AUTO) {
+        for (uint32_t i = 0U; i < AUDIO_RECORDING_SAMPLE_COUNT; i++)
+            assert(pdmRecordingBuffer[i] == (int16_t)0xA5A5);
+        return;
+    }
     assert(status.sample_count <= AUDIO_RECORDING_SAMPLE_COUNT);
     for (uint32_t i = 0U; i < status.sample_count; i++) {
         assert(pdmRecordingBuffer[i] == expected_sample(i));
@@ -302,9 +382,24 @@ int main(void)
     assert(pdmRecordingStatus.sample_count == AUDIO_RECORDING_SAMPLE_COUNT);
     assert(stop_count == 1U);
 
+    run(LIVE_AUTO);
+    assert(pdmLiveStatus.state == PDM_RECORDING_COMPLETE);
+    assert(live_consumed == AUDIO_RECORDING_SAMPLE_COUNT && pdmLiveStatus.overrun_count == 0U);
+    run(LIVE_MANUAL);
+    assert(pdmLiveStatus.state == PDM_RECORDING_STOPPED && live_consumed == 1020U);
+    run(LIVE_QUEUE_FULL);
+    assert(pdmLiveStatus.state == PDM_RECORDING_OVERRUN && pdmLiveStatus.overrun_count == 1U);
+    assert(live_consumed == 8160U);
+    run(LIVE_DMA_ERROR);
+    assert(pdmLiveStatus.state == PDM_RECORDING_ERROR && live_consumed == 120U);
+    run(LIVE_START_ERROR);
+    assert(pdmLiveStatus.state == PDM_RECORDING_ERROR && live_consumed == 0U);
+    run(LIVE_STOP_ERROR);
+    assert(pdmLiveStatus.state == PDM_RECORDING_STOPPED && stop_count == 2U);
+
     m_capture_ready = 0U;
     assert(exec_pdm_task(NULL) == -1);
     assert(pdmRecordingStatus.state == PDM_RECORDING_ERROR);
-    puts("PASS: start/stop/clear/status, restart, 30-second limit, overruns and failures");
+    puts("PASS: buffered/live capture, queue wrap/overrun, stop/limit, retained SDRAM and failures");
     return 0;
 }

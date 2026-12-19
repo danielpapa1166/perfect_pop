@@ -33,6 +33,14 @@ def packets(audio=None, transfer_id=7, sample_rate=44100, reason=upload.CAPTURE_
     return result, audio
 
 
+def live_packets(audio=b"\x01\x00" * 1020, limit=1440000):
+    result, audio = packets(audio, sample_rate=48000, reason=upload.CAPTURE_LIVE)
+    result[0] = upload.encode_frame(upload.START, 7, 0, struct.pack("<I", upload.START_FLAG_LIVE))
+    result[1] = upload.encode_frame(upload.CONFIG, 7, 1, upload.CONFIG_PAYLOAD.pack(
+        48000, 16, 1, limit, limit * 2, upload.PCM_S16LE, upload.CAPTURE_LIVE, 0))
+    return result, audio
+
+
 class ReceiverTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -160,7 +168,7 @@ class ReceiverTests(unittest.TestCase):
         incoming = bytearray(b"".join(frames))
 
         class FakeSerial:
-            def __init__(self, port, baud, timeout):
+            def __init__(self, port, baud, timeout, write_timeout):
                 self.port, self.baud, self.timeout = port, baud, timeout
 
             def __enter__(self): return self
@@ -182,6 +190,115 @@ class ReceiverTests(unittest.TestCase):
         ]), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(upload.main(), 0)
         self.assert_audio(audio)
+
+    def test_live_readiness_heartbeat_stop_and_short_wav(self):
+        sent = []
+        self.receiver.send_ready = sent.append
+        frames, audio = live_packets()
+        self.feed(frames[0])
+        self.receiver.poll_ready(now=1.0)
+        self.assertEqual(sent, [])  # No READY before CONFIG/file creation.
+        self.feed(frames[1])
+        ready = upload.encode_frame(upload.HOST_READY, 7, 0)
+        self.assertEqual(sent, [ready])
+        self.assertTrue(list(self.path.glob("*.wav.part")))
+        self.receiver.poll_ready(now=1.49)
+        self.assertEqual(len(sent), 1)
+        self.receiver.poll_ready(now=1.5)
+        self.assertEqual(sent, [ready, ready])
+        self.feed(b"".join(frames[2:]), now=2.0)
+        self.receiver.poll_ready(now=3.0)
+        self.assertEqual(len(sent), 2)
+        self.assert_audio(audio, 48000)
+        self.assertTrue(list(self.path.glob("live_*.wav")))
+
+    def test_live_limit_and_empty_stop(self):
+        for audio in (b"\x00\x80" * 25, b""):
+            with self.subTest(samples=len(audio) // 2):
+                frames, _ = live_packets(audio, limit=25)
+                self.feed(b"".join(frames))
+                path = max(self.path.glob("*.wav"), key=lambda path: path.stat().st_mtime_ns)
+                with wave.open(str(path), "rb") as wav:
+                    self.assertEqual(wav.getnframes(), len(audio) // 2)
+                    self.assertEqual(wav.readframes(25), audio)
+        self.assertEqual(self.receiver.completed_count, 2)
+
+    def test_live_abort_or_timeout_stops_readiness(self):
+        for abort in (False, True):
+            sent = []
+            self.receiver.send_ready = sent.append
+            frames, _ = live_packets()
+            self.feed(b"".join(frames[:3]))
+            if abort:
+                self.feed(upload.encode_frame(upload.ABORT, 7, 3, struct.pack("<II", 7, 6)))
+            else:
+                self.assertTrue(self.receiver.poll_timeout(now=7.0))
+            self.receiver.poll_ready(now=8.0)
+            self.assertEqual(len(sent), 1)
+            self.assertFalse(list(self.path.glob("*.wav")))
+
+    def test_start_flags_and_live_config_must_agree(self):
+        self.feed(upload.encode_frame(upload.START, 7, 0, struct.pack("<I", 2)))
+        self.assertIsNone(self.receiver.transfer)
+        frames, _ = live_packets()
+        frames[0] = upload.encode_frame(upload.START, 7, 0)  # Legacy START means buffered.
+        self.feed(b"".join(frames[:2]))
+        self.assertIsNone(self.receiver.transfer)
+        self.assertFalse(list(self.path.glob("*.wav.part")))
+
+    def test_live_readiness_requires_writable_output(self):
+        sent = []
+        self.receiver.send_ready = sent.append
+        frames, _ = live_packets()
+        with patch.object(Path, "open", side_effect=OSError("disk full")):
+            self.feed(frames[0])
+            with self.assertRaises(OSError):
+                self.feed(frames[1])
+        self.assertEqual(sent, [])
+
+    def test_cli_live_handshake_and_once_saves_wav(self):
+        frames, audio = live_packets()
+        incoming = bytearray(b"".join(frames[:2]))
+        sent = []
+
+        class FakeSerial:
+            def __init__(self, *args, **kwargs): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            @property
+            def in_waiting(self): return len(incoming)
+            def read(self, size):
+                if not incoming: raise AssertionError("Live receiver did not send READY")
+                result = bytes(incoming[:size])
+                del incoming[:size]
+                return result
+            def write(self, data):
+                sent.append(data)
+                if len(sent) == 1: incoming.extend(b"".join(frames[2:]))
+                return len(data)
+
+        with patch.dict(sys.modules, {"serial": types.SimpleNamespace(Serial=FakeSerial, SerialException=OSError)}), \
+                patch.object(sys, "argv", ["receive_recording.py", "--once", "--output-dir", str(self.path)]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(upload.main(), 0)
+        self.assertEqual(sent, [upload.encode_frame(upload.HOST_READY, 7, 0)])
+        self.assert_audio(audio, 48000)
+
+    @unittest.skipUnless(os.environ.get("PP_LIVE_TEST_FIXTURE"), "Live firmware fixture not supplied")
+    def test_actual_live_firmware_frames_to_wav(self):
+        self.feed(Path(os.environ["PP_LIVE_TEST_FIXTURE"]).read_bytes(), chunk=4096)
+        self.assertEqual(self.receiver.completed_count, 4)
+        counts = []
+        for path in self.path.glob("*.wav"):
+            with wave.open(str(path), "rb") as wav:
+                self.assertEqual(wav.getframerate(), 48000)
+                count = wav.getnframes()
+                expected = b"".join(struct.pack("<h", index % 65536 - 32768) for index in range(count))
+                self.assertEqual(wav.readframes(count), expected)
+                counts.append(count)
+        self.assertEqual(counts.count(1440000), 2)
+        self.assertIn(0, counts)
+        self.assertEqual(sum(512 < count < 1440000 for count in counts), 1)
 
     @unittest.skipUnless(os.environ.get("PP_UART_TEST_FIXTURE"), "Firmware fixture not supplied")
     def test_actual_firmware_frames_to_wav(self):
