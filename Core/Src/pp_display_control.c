@@ -50,8 +50,6 @@ static pdm_recording_result_t s_capture_command_result;
 static uart_upload_result_t s_upload_request_result;
 static int s_last_action_upload;
 static int s_live_streaming_selected;
-/* UI preview only; a future streaming service will provide the actual state. */
-static int s_live_streaming_ui_started;
 
 void display_touch_interrupt_handler(void)
 {
@@ -187,7 +185,25 @@ static const char *upload_state_text(uart_upload_state_t state)
         case UART_UPLOAD_QUEUED: return "Queued";
         case UART_UPLOAD_SENDING: return "Sending";
         case UART_UPLOAD_COMPLETE: return "Sent";
+        case UART_UPLOAD_WAITING_HOST: return "Waiting for PC";
+        case UART_UPLOAD_STOPPING: return "Stopping";
         default: return "Failed";
+    }
+}
+
+static int transfer_busy(uart_upload_status_t status)
+{
+    return status.state == UART_UPLOAD_QUEUED || status.state == UART_UPLOAD_SENDING ||
+           status.state == UART_UPLOAD_WAITING_HOST || status.state == UART_UPLOAD_STOPPING;
+}
+
+static const char *stream_error_text(uart_upload_status_t status)
+{
+    if (!status.live || status.state != UART_UPLOAD_ERROR) return recording_command_message();
+    switch (status.error) {
+        case UART_UPLOAD_ERROR_HOST_TIMEOUT: return "PC not ready or disconnected";
+        case UART_UPLOAD_ERROR_CAPTURE: return "Capture failed / queue overrun";
+        default: return "UART transfer failed";
     }
 }
 
@@ -197,15 +213,15 @@ static void recording_controls_update(void)
     const uart_upload_status_t upload = uart_upload_get_status();
     const int pending = status.pending_command != PDM_RECORDING_COMMAND_NONE;
     const int active = status.state == PDM_RECORDING_ACTIVE;
-    const int upload_busy = upload.state == UART_UPLOAD_QUEUED ||
-                            upload.state == UART_UPLOAD_SENDING;
+    const int upload_busy = transfer_busy(upload);
+    const int live_busy = upload_busy && upload.live;
     const int backend_busy = pending || active || status.buffer_in_use || upload_busy;
     const int capture_button_disabled = s_live_streaming_selected
-        ? (!s_live_streaming_ui_started && backend_busy)
+        ? ((!live_busy && backend_busy) || upload.state == UART_UPLOAD_STOPPING)
         : (pending || status.buffer_in_use || upload_busy);
 
     lv_label_set_text(s_capture_button_label, s_live_streaming_selected
-        ? (s_live_streaming_ui_started ? "Stop stream" : "Start stream")
+        ? (live_busy ? "Stop stream" : "Start stream")
         : (active ? "Stop recording" : "Start recording"));
     if (capture_button_disabled) lv_obj_add_state(s_capture_button, LV_STATE_DISABLED);
     else lv_obj_remove_state(s_capture_button, LV_STATE_DISABLED);
@@ -216,14 +232,19 @@ static void recording_controls_update(void)
     if (s_live_streaming_selected || backend_busy || !uploadable)
         lv_obj_add_state(s_upload_button, LV_STATE_DISABLED);
     else lv_obj_remove_state(s_upload_button, LV_STATE_DISABLED);
-    if (backend_busy || s_live_streaming_ui_started)
+    if (backend_busy)
         lv_obj_add_state(s_live_streaming_checkbox, LV_STATE_DISABLED);
     else lv_obj_remove_state(s_live_streaming_checkbox, LV_STATE_DISABLED);
 
     if (s_live_streaming_selected) {
+        const pdm_live_status_t live = pdm_live_get_status();
         lv_label_set_text_fmt(s_capture_status_label,
-            "Mode: Live streaming\nStream: %s (UI preview)\nNo audio is transmitted yet",
-            s_live_streaming_ui_started ? "Started" : "Stopped");
+            "Mode: Live streaming\nStream: %s | PC: %s\nCaptured: %lu / %lu\nSent: %lu\nOverruns: %lu\n%s",
+            upload.live ? upload_state_text(upload.state) : "Idle",
+            upload.live && upload.host_ready ? "Ready" : "Waiting",
+            (unsigned long)live.sample_count, (unsigned long)AUDIO_RECORDING_SAMPLE_COUNT,
+            (unsigned long)(upload.live ? upload.sent_samples : 0U),
+            (unsigned long)live.overrun_count, stream_error_text(upload));
         return;
     }
 
@@ -244,14 +265,9 @@ static void recording_button_event_callback(lv_event_t *event)
     const pdm_recording_status_t status = pdm_recording_get_status();
     if (s_live_streaming_selected) {
         const uart_upload_status_t upload = uart_upload_get_status();
-        if (!s_live_streaming_ui_started &&
-            (status.state == PDM_RECORDING_ACTIVE || status.buffer_in_use ||
-             status.pending_command != PDM_RECORDING_COMMAND_NONE ||
-             upload.state == UART_UPLOAD_QUEUED || upload.state == UART_UPLOAD_SENDING)) {
-            return;
-        }
-        /* Intentionally UI-only: do not start/stop buffered capture here. */
-        s_live_streaming_ui_started = !s_live_streaming_ui_started;
+        s_last_action_upload = 1;
+        s_upload_request_result = upload.live && transfer_busy(upload)
+            ? uart_live_stop() : uart_live_start();
         recording_controls_update();
         return;
     }
@@ -265,9 +281,9 @@ static void recording_mode_event_callback(lv_event_t *event)
     (void)event;
     const pdm_recording_status_t status = pdm_recording_get_status();
     const uart_upload_status_t upload = uart_upload_get_status();
-    if (s_live_streaming_ui_started || status.state == PDM_RECORDING_ACTIVE ||
+    if (status.state == PDM_RECORDING_ACTIVE ||
         status.buffer_in_use || status.pending_command != PDM_RECORDING_COMMAND_NONE ||
-        upload.state == UART_UPLOAD_QUEUED || upload.state == UART_UPLOAD_SENDING) {
+        transfer_busy(upload)) {
         /* Restore the selected mode if a client became busy since the last
          * display update. Programmatic state changes do not emit this event. */
         if (s_live_streaming_selected)
@@ -276,7 +292,6 @@ static void recording_mode_event_callback(lv_event_t *event)
         return;
     }
     s_live_streaming_selected = lv_obj_is_checked(s_live_streaming_checkbox);
-    s_live_streaming_ui_started = 0;
     s_last_action_upload = 0;
     s_capture_command_result = PDM_RECORDING_OK;
     recording_controls_update();

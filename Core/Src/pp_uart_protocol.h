@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 
-/* Version 1 buffered recording upload. See tools/serial_receiver/PROTOCOL.md.
+/* Version 1 buffered upload/live streaming. See tools/serial_receiver/PROTOCOL.md.
  * Every integer and PCM sample is little endian; structures are never sent. */
 #define PP_UART_UPLOAD_MAGIC "PPAU"
 #define PP_UART_UPLOAD_VERSION 1U
@@ -18,13 +18,16 @@
 #define PP_UART_UPLOAD_PCM_S16LE 1U
 #define PP_UART_UPLOAD_CAPTURE_COMPLETE 1U
 #define PP_UART_UPLOAD_CAPTURE_STOPPED 2U
+#define PP_UART_UPLOAD_CAPTURE_LIVE 3U
+#define PP_UART_START_FLAG_LIVE 1U
 
 typedef enum {
     PP_UART_UPLOAD_START = 1,
     PP_UART_UPLOAD_CONFIG = 2,
     PP_UART_UPLOAD_DATA = 3,
     PP_UART_UPLOAD_END = 4,
-    PP_UART_UPLOAD_ABORT = 5
+    PP_UART_UPLOAD_ABORT = 5,
+    PP_UART_HOST_READY = 6
 } pp_uart_upload_message_t;
 
 static inline void pp_uart_put_u16(uint8_t *p, uint16_t value)
@@ -36,6 +39,12 @@ static inline void pp_uart_put_u16(uint8_t *p, uint16_t value)
 static inline void pp_uart_put_u32(uint8_t *p, uint32_t value)
 {
     for (size_t i = 0U; i < 4U; i++) p[i] = (uint8_t)(value >> (8U * i));
+}
+
+static inline uint32_t pp_uart_get_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
 /* CRC-32/ISO-HDLC, matching Python zlib.crc32(). Keep the running state

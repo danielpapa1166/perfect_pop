@@ -18,14 +18,17 @@ typedef enum {
     PDM_RECORDING_OVERRUN,
     PDM_RECORDING_ERROR,
     PDM_RECORDING_STOPPED,
-    PDM_RECORDING_CLEARING
+    PDM_RECORDING_CLEARING,
+    PDM_RECORDING_WAITING_HOST
 } pdm_recording_state_t;
 
 typedef enum {
     PDM_RECORDING_COMMAND_NONE = 0,
     PDM_RECORDING_COMMAND_START,
     PDM_RECORDING_COMMAND_STOP,
-    PDM_RECORDING_COMMAND_CLEAR
+    PDM_RECORDING_COMMAND_CLEAR,
+    PDM_RECORDING_COMMAND_START_LIVE,
+    PDM_RECORDING_COMMAND_STOP_LIVE
 } pdm_recording_command_t;
 
 typedef enum {
@@ -50,6 +53,13 @@ typedef struct {
     const int16_t *samples;
     pdm_recording_status_t status;
 } pdm_recording_view_t;
+
+typedef struct {
+    pdm_recording_state_t state;
+    uint32_t sample_count;
+    uint32_t overrun_count;
+} pdm_live_status_t;
+extern volatile pdm_live_status_t pdmLiveStatus;
 
 /* Inspect these in GDB. Only samples below sample_count are valid.
  * COMPLETE means the entire recording is retained and DMA has stopped. */
@@ -83,6 +93,18 @@ pdm_recording_status_t pdm_recording_get_status(void);
  * The owner must release exactly once, including on transfer failure. */
 pdm_recording_result_t pdm_recording_acquire_buffer(pdm_recording_view_t *view);
 void pdm_recording_release_buffer(void);
+
+/* UART worker owns a live reservation from handshake through END/ABORT.
+ * Stored SDRAM audio and its recording status are preserved. Start/Clear and
+ * buffered uploads are blocked until release. All calls are task-context.
+ * notify is called by the capture task when a packet is ready or DMA stops. */
+pdm_recording_result_t pdm_live_reserve(void (*notify)(void));
+pdm_recording_result_t pdm_live_start(void);
+pdm_recording_result_t pdm_live_stop(void);
+pdm_recording_result_t pdm_live_release(void);
+pdm_live_status_t pdm_live_get_status(void);
+/* Single consumer (UART task). Returns the number of samples copied. */
+uint32_t pdm_live_read(int16_t *samples, uint32_t capacity);
 
 /* Long-running capture worker. Initializes the module, then waits for Start. */
 int exec_pdm_task(DFSDM_Filter_HandleTypeDef * const dfsdm_filter_hdl);

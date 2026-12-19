@@ -209,13 +209,12 @@ with Start/Stop, Clear and Upload buttons and displays capture/transfer state,
 samples and overruns.
 It uses the public API from LVGL callbacks and polls status in the display task.
 
-The **Live streaming** checkbox selects a UI preview of the future live mode.
-Unchecked (the default), Start/Stop controls buffered recording. Checked,
-Start/Stop toggles only the live UI state, and the status explicitly identifies
-it as a preview with no audio transmission. Clear/Upload are disabled in this
-mode. Mode changes are disabled during recording, upload, pending capture
-commands, and an active live preview; stop the preview before switching back.
-Host readiness, actual streaming, and its automatic stop are future work.
+The **Live streaming** checkbox selects the capture mode. Unchecked (the
+default), Start/Stop controls buffered recording. Checked, **Start stream**
+starts the UART handshake and **Stop stream** stops live capture and drains
+the queued samples. Clear/Upload are disabled in live mode; mode changes are
+disabled while capture, clearing, or a transfer is active. The status shows
+host readiness, captured/sent samples, overruns and transfer errors.
 
 For an example without touching the screen, set
 `AUDIO_RECORDING_STARTUP_TEST` to `1U` in `pp_audio_buffer_config.h`.
@@ -260,8 +259,8 @@ successful recording. `--timeout` sets the active-transfer idle timeout
 
 Device text **Sent** means UART transmission finished; the passive host alone
 can confirm that a WAV was saved. Samples remain in SDRAM after success or
-failure, so the same recording can be uploaded again. UART live streaming and
-host control commands are outside this implementation.
+failure, so the same recording can be uploaded again. The host cannot remotely
+start/stop capture; the touchscreen initiates these operations.
 
 Firmware clients use `uart_upload_recording()` and `uart_upload_get_status()`
 from `Core/Src/pp_uart.h`. A task-context request returns OK when queued; status
@@ -270,7 +269,45 @@ UART task stages packets in DMA-accessible SRAM, waits for DMA/TC completion,
 and releases the recording read lease on completion/failure. Existing integer
 diagnostic send APIs remain available but are serialized against uploads.
 The existing serial plotter/console reader continue to use their legacy frame
-format; use `receive_recording.py` for buffered WAV upload.
+format; use `receive_recording.py` for buffered WAV upload and live streaming.
+
+## Live audio streaming
+
+Start the same receiver shown above, select **Live streaming** on the device,
+and press **Start stream**. START carries a live-mode flag; CONFIG announces
+48 kHz, signed 16-bit mono PCM and the maximum capture size. The PC validates
+CONFIG, opens its output file, then sends HOST_READY. Only then does the
+device start microphone DMA. The host repeats READY every 500 ms while receiving.
+The device waits up to 5 seconds for initial readiness and aborts if no READY
+arrives for 2 seconds during the stream. This detects a stopped/disconnected
+receiver; it is not an acknowledgement of individual audio packets.
+
+Live samples use an 8192-sample (16 KiB, about 171 ms at 48 kHz) internal RAM
+queue, with 512-sample UART packets. Existing SDRAM audio and recording status
+are preserved. Live Start/Clear/upload are mutually exclusive with buffered
+operations. Capture stops automatically at `AUDIO_RECORDING_TIME_LIMIT_S`
+(currently 30 seconds), or when **Stop stream** is pressed. Stop also cancels
+the initial host wait. The final queued samples are transmitted before END;
+END contains the actual sample count, which can be below the CONFIG limit.
+Stopping before capture begins produces an empty WAV if the receiver is present.
+
+Successful streams become timestamped `live_*.wav` files. Capture/queue
+overruns and UART errors abort streaming; failed transfers retain `.wav.part`
+files. Live audio is not retained for a later retry. No packet acknowledgements,
+retransmission, or new frame-drop reporting mechanism are implemented; the
+existing protocol integrity checks are reused.
+
+At 48 kHz the PCM payload is 96,000 bytes/s; framing brings this to about
+98,250 bytes/s (982,500 bit/s at 8N1), within the configured 1.5 Mbaud rate.
+The queue absorbs short scheduling delays, but actual adapter throughput,
+display coexistence and sustained lossless capture require target validation.
+The existing DSP path remains disconnected as described above.
+
+Task-context clients use `uart_live_start()` / `uart_live_stop()` and
+`uart_upload_get_status()` (`live`, `host_ready`, state, progress, error).
+`pdm_live_get_status()` exposes capture state/count/overruns separately from
+the retained recording. The UART worker owns the PDM live reservation and
+uses the existing circular RX DMA for READY messages.
 
 Wire format: `tools/serial_receiver/PROTOCOL.md`. Automated sender/receiver
 tests: `tools/uart_upload_test/README.md`.
